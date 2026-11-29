@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "project": "<Project Name>",
+  "rules": [
+    "Never delete, rename, or reorder tasks.",
+    "Execute ONE task with passes=false at a time (sequentially, verified before starting the next).",
+    "Only set passes=true after post-final-edit E2E verification."
+  ],
+  "tasks": [
+    {
+      "id": "FEAT-001",
+      "category": "functional",
+      "priority": "high",
+      "description": "<User-visible capability and exact acceptance steps>",
+      "steps": [
+        "<Step 1: user action>",
+        "<Step 2: expected visible/API outcome>"
+      ],
+      "passes": false,
+      "verifiedAt": null,
+      "evidence": null
+    }
+  ]
+}

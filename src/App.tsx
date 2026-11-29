@@ -8,9 +8,12 @@ import { TopBar } from './components/TopBar';
 import {
   applyDepthBrushStroke,
   applyDepthContrast,
+  buildPresetComicPanels,
+  detectComicPanels,
   parseAndValidateBlueprint,
   parseAndValidateSceneManifest,
 } from './engine/depthPipeline';
+import { parseInspectionTimeParam } from './engine/visionAnalysis';
 import {
   computeLdiAndInpaintAssets,
   exportDepthMapDataUrl,
@@ -18,12 +21,19 @@ import {
   loadCleanPlateCanvas,
   loadExternalDepthBuffer,
   prepareImageAssets,
+  requestAiDepthEstimation,
   type ComputedLdiAssets,
   type LoadedImageAssets,
 } from './engine/imageProcessor';
 import { STUDIO_SCENES } from './engine/presets';
 import type {
+  AtmosphereMode,
+  ComicLayoutPreset,
+  ComicPanelRect,
+  ComicPlaybackMode,
+  DepthSourceKind,
   DepthViewOverlay,
+  FrameAspectPreset,
   RenderPipelineMode,
   SceneDepthBlueprint,
   StudioScenePreset,
@@ -59,8 +69,15 @@ function parseInitialUrlOverrides(scenes: StudioScenePreset[]) {
       tab: 'scene' as WorkspaceTab,
       overlay: 'final' as DepthViewOverlay,
       pipeline: 'pom' as RenderPipelineMode,
+      aspect: 'original' as FrameAspectPreset,
+      comicMode: (scenes[0].defaultComicMode ?? 'off') as ComicPlaybackMode,
+      atmosphere: scenes[0].defaultAtmosphere,
+      lightRays: scenes[0].defaultLightRays ?? 0.22,
+      ambientSway: scenes[0].defaultAmbientSway ?? 0.2,
       dockCollapsed: false,
       paused: false,
+      lockedTimeSec: null as number | null,
+      effectsBypass: false,
     };
   }
   const params = new URLSearchParams(window.location.search);
@@ -68,48 +85,119 @@ function parseInitialUrlOverrides(scenes: StudioScenePreset[]) {
   const scene = scenes.find((s) => s.id === sceneParam) ?? scenes[0];
 
   const tabParam = params.get('tab');
-  const tab: WorkspaceTab =
-    tabParam === 'layers' || tabParam === 'depth' || tabParam === 'scene' ? tabParam : 'scene';
-
   const overlayParam = params.get('overlay');
+  const tab: WorkspaceTab =
+    tabParam === 'comic' ||
+    tabParam === 'layers' ||
+    tabParam === 'depth' ||
+    tabParam === 'masks' ||
+    tabParam === 'scene'
+      ? tabParam
+      : overlayParam === 'masks'
+        ? 'masks'
+        : 'scene';
+
   const overlay: DepthViewOverlay =
     overlayParam === 'heatmap' ||
     overlayParam === 'grayscale' ||
     overlayParam === 'split' ||
+    overlayParam === 'masks' ||
     overlayParam === 'final'
       ? overlayParam
       : tab === 'depth'
         ? 'heatmap'
-        : 'final';
+        : tab === 'masks'
+          ? 'masks'
+          : 'final';
 
   const pipeParam = params.get('pipeline');
   const pipeline: RenderPipelineMode =
     pipeParam === 'ldi' || pipeParam === 'exploded' || pipeParam === 'pom' ? pipeParam : 'pom';
 
-  const dockCollapsed = params.get('dock') === '0';
-  const paused = params.get('paused') === '1';
+  const aspectParam = params.get('aspect');
+  const aspect: FrameAspectPreset =
+    aspectParam === '9:16' || aspectParam === '1:1' || aspectParam === '16:9'
+      ? aspectParam
+      : 'original';
 
-  return { scene, tab, overlay, pipeline, dockCollapsed, paused };
+  const comicParam = params.get('comic');
+  const comicMode: ComicPlaybackMode =
+    comicParam === 'living-page' || comicParam === 'cinema-tour' || comicParam === 'off'
+      ? comicParam
+      : (scene.defaultComicMode ?? 'off');
+
+  const atmoParam = params.get('atmo');
+  const atmosphere: AtmosphereMode =
+    atmoParam === 'none' ||
+    atmoParam === 'dust' ||
+    atmoParam === 'mist' ||
+    atmoParam === 'rain' ||
+    atmoParam === 'snow' ||
+    atmoParam === 'embers'
+      ? atmoParam
+      : scene.defaultAtmosphere;
+
+  const raysParam = params.get('rays');
+  const parsedRays = raysParam !== null ? Number(raysParam) : NaN;
+  const lightRays = Number.isFinite(parsedRays)
+    ? Math.max(0, Math.min(1, parsedRays))
+    : (scene.defaultLightRays ?? 0.22);
+
+  const swayParam = params.get('sway');
+  const parsedSway = swayParam !== null ? Number(swayParam) : NaN;
+  const ambientSway = Number.isFinite(parsedSway)
+    ? Math.max(0, Math.min(1, parsedSway))
+    : (scene.defaultAmbientSway ?? 0.2);
+
+  const dockCollapsed = params.get('dock') === '0';
+  const lockedTimeSec = parseInspectionTimeParam(params.get('t'));
+  const paused = params.get('paused') === '1' || lockedTimeSec !== null;
+  const fxParam = params.get('fx');
+  const effectsBypass = fxParam === '0' || fxParam === 'off' || params.get('before') === '1';
+
+  return {
+    scene,
+    tab,
+    overlay,
+    pipeline,
+    aspect,
+    comicMode,
+    atmosphere,
+    lightRays,
+    ambientSway,
+    dockCollapsed,
+    paused,
+    lockedTimeSec,
+    effectsBypass,
+  };
 }
 
 export default function App() {
   const boot = useMemo(() => parseInitialUrlOverrides(STUDIO_SCENES), []);
   const initialScene = boot.scene;
   const viewportRef = useRef<ParallaxViewportHandle | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   const [state, setState] = useState<StudioState>({
     activeTab: boot.tab,
     sceneId: initialScene.id,
     pipelineMode: boot.pipeline,
+    frameAspect: boot.aspect,
+    moodPresetId: initialScene.defaultParallaxStrength ? 'soft-volume' : null,
     motionPreset: initialScene.defaultMotion,
     isPlaying: !boot.paused,
-    speed: 1.0,
-    parallaxStrength: 0.65,
+    lockedTimeSec: boot.lockedTimeSec,
+    speed: 0.9,
+    parallaxStrength: initialScene.defaultParallaxStrength ?? 0.34,
     convergence: initialScene.defaultConvergence,
-    dofAmount: 0.25,
-    chromaticAmount: 0.16,
-    vignetteAmount: 0.34,
-    atmosphere: initialScene.defaultAtmosphere,
+    dofAmount: 0.2,
+    chromaticAmount: 0.1,
+    vignetteAmount: 0.28,
+    atmosphere: boot.atmosphere,
+    lightRays: boot.lightRays,
+    ambientSway: boot.ambientSway,
+    effects: initialScene.effects ?? [],
+    effectsBypass: boot.effectsBypass,
     foregroundCut: initialScene.defaultForegroundCut,
     midgroundCut: initialScene.defaultMidgroundCut,
     layerSeparation: 0.6,
@@ -120,6 +208,12 @@ export default function App() {
     brushRadius: 0.09,
     brushStrength: 0.7,
     depthContrast: 1.0,
+    comicMode: boot.comicMode,
+    comicLayout: 'auto',
+    comicPanels: initialScene.comicPanels ?? [],
+    comicActivePanel: -1,
+    comicSplitRatio: 0.5,
+    comicHoldSec: 3.4,
   });
 
   const [dockCollapsed, setDockCollapsed] = useState(boot.dockCollapsed);
@@ -128,14 +222,21 @@ export default function App() {
   const [recipeOpen, setRecipeOpen] = useState(false);
   const [loadingScene, setLoadingScene] = useState(true);
   const [sceneError, setSceneError] = useState<string | null>(null);
+  const [timelineSec, setTimelineSec] = useState<number>(boot.lockedTimeSec ?? 0);
 
   const [customImageUrl, setCustomImageUrl] = useState<string | null>(null);
   const [customTitle, setCustomTitle] = useState<string | null>(null);
   const [customNote, setCustomNote] = useState<string | null>(null);
   const [customBlueprint, setCustomBlueprint] = useState<SceneDepthBlueprint | null>(null);
 
-  // External studio passes (can come from Scene Manifest JSON or direct user upload)
+  // External studio passes (can come from Scene Manifest JSON, live AI Depth Anything V2, or user PNG upload)
   const [customDepthMapUrl, setCustomDepthMapUrl] = useState<string | null>(null);
+  const [depthSource, setDepthSource] = useState<DepthSourceKind>(
+    initialScene.depthMapUrl ? 'ai-onnx' : 'blueprint',
+  );
+  const [aiDepthBusy, setAiDepthBusy] = useState(false);
+  const [aiDepthNote, setAiDepthNote] = useState<string | null>(null);
+  const [comicNote, setComicNote] = useState<string | null>(null);
   const [invertExternalDepth, setInvertExternalDepth] = useState(false);
   const [snapExternalDepth, setSnapExternalDepth] = useState(true);
 
@@ -171,12 +272,18 @@ export default function App() {
       imageUrl: customImageUrl ? '(uploaded-data-url)' : activePreset.imageUrl,
       ...(activePreset.depthMapUrl ? { depthMapUrl: activePreset.depthMapUrl } : {}),
       ...(activePreset.cleanPlateUrl ? { cleanPlateUrl: activePreset.cleanPlateUrl } : {}),
+      ...(state.comicPanels.length >= 2 ? { comicPanels: state.comicPanels } : {}),
+      ...(state.comicMode !== 'off' ? { defaultComicMode: state.comicMode } : {}),
       aspectRatio: imageAssets?.aspectRatio ?? activePreset.aspectRatio,
       defaultMotion: state.motionPreset,
       defaultAtmosphere: state.atmosphere,
       defaultConvergence: state.convergence,
       defaultForegroundCut: state.foregroundCut,
       defaultMidgroundCut: state.midgroundCut,
+      defaultParallaxStrength: state.parallaxStrength,
+      defaultLightRays: state.lightRays,
+      defaultAmbientSway: state.ambientSway,
+      ...(state.effects.length > 0 ? { effects: state.effects } : {}),
       cinematographyNote: activeNote,
       blueprint: activeBlueprint,
     }),
@@ -185,17 +292,23 @@ export default function App() {
       activeSceneTitle,
       customImageUrl,
       imageAssets,
+      state.comicPanels,
+      state.comicMode,
       state.motionPreset,
       state.atmosphere,
       state.convergence,
       state.foregroundCut,
       state.midgroundCut,
+      state.parallaxStrength,
+      state.lightRays,
+      state.ambientSway,
+      state.effects,
       activeNote,
       activeBlueprint,
     ],
   );
 
-  // Load source image + depth buffer (external Depth PNG if present, otherwise blueprint synthesis + RGB Guided Filter)
+  // Load source image + depth buffer (external/AI Depth PNG if present, otherwise blueprint synthesis + RGB Guided Filter)
   useEffect(() => {
     let cancelled = false;
     setLoadingScene(true);
@@ -211,6 +324,7 @@ export default function App() {
             assets,
             applyGuidedSnap: snapExternalDepth,
             invert: invertExternalDepth,
+            softenCliffs: true,
           });
         } else {
           depth = generateInitialDepth(assets, activeBlueprint);
@@ -237,6 +351,13 @@ export default function App() {
     snapExternalDepth,
     invertExternalDepth,
   ]);
+
+  // Abort any in-flight AI depth request on unmount
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+    };
+  }, []);
 
   // Load optional HD Clean Plate background whenever active cleanPlateUrl or display size changes
   useEffect(() => {
@@ -299,7 +420,11 @@ export default function App() {
         setDockCollapsed((c) => !c);
       } else if (e.key === ' ') {
         e.preventDefault();
-        setState((prev) => ({ ...prev, isPlaying: !prev.isPlaying }));
+        setState((prev) => ({
+          ...prev,
+          isPlaying: !prev.isPlaying,
+          lockedTimeSec: !prev.isPlaying ? null : prev.lockedTimeSec,
+        }));
       } else if (e.key === 'Escape') {
         setTechniquesOpen(false);
         setExportOpen(false);
@@ -310,9 +435,68 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Low-frequency (~5Hz) timeline readout poll while playing (never 60Hz setState in RAF)
+  useEffect(() => {
+    if (state.lockedTimeSec !== null) {
+      setTimelineSec(state.lockedTimeSec);
+      return;
+    }
+    if (!state.isPlaying) return;
+    const id = window.setInterval(() => {
+      const t = viewportRef.current?.getCurrentTimeSec();
+      if (typeof t === 'number' && Number.isFinite(t)) {
+        setTimelineSec(t % 8);
+      }
+    }, 180);
+    return () => window.clearInterval(id);
+  }, [state.isPlaying, state.lockedTimeSec]);
+
   const updateState = useCallback((patch: Partial<StudioState>) => {
-    setState((prev) => ({ ...prev, ...patch }));
+    setState((prev) => ({
+      ...prev,
+      ...patch,
+      ...(patch.isPlaying === true && patch.lockedTimeSec === undefined
+        ? { lockedTimeSec: null }
+        : {}),
+    }));
   }, []);
+
+  const handleScrubTime = useCallback((sec: number) => {
+    const clamped = Math.max(0, Math.min(8, sec));
+    setTimelineSec(clamped);
+    setState((prev) => ({
+      ...prev,
+      isPlaying: false,
+      lockedTimeSec: clamped,
+    }));
+  }, []);
+
+  const handleToggleEffectLayer = useCallback((effectId: string) => {
+    setState((prev) => ({
+      ...prev,
+      effectsBypass: false,
+      effects: prev.effects.map((fx) =>
+        fx.id === effectId ? { ...fx, enabled: fx.enabled === false } : fx,
+      ),
+    }));
+  }, []);
+
+  const handleUpdateEffectOpacity = useCallback((effectId: string, opacity: number) => {
+    const clamped = Math.max(0, Math.min(1, opacity));
+    setState((prev) => ({
+      ...prev,
+      effectsBypass: false,
+      effects: prev.effects.map((fx) => (fx.id === effectId ? { ...fx, opacity: clamped } : fx)),
+    }));
+  }, []);
+
+  const handleResetEffects = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      effectsBypass: false,
+      effects: activePreset.effects ? activePreset.effects.map((fx) => ({ ...fx })) : [],
+    }));
+  }, [activePreset]);
 
   const handleSelectTab = useCallback((tab: WorkspaceTab) => {
     if (tab === 'techniques') {
@@ -325,63 +509,306 @@ export default function App() {
       ...prev,
       activeTab: tab,
       depthOverlay:
-        tab === 'depth' && prev.depthOverlay === 'final'
-          ? 'heatmap'
+        tab === 'masks'
+          ? 'masks'
           : tab === 'depth'
-            ? prev.depthOverlay
+            ? prev.depthOverlay === 'final' || prev.depthOverlay === 'masks'
+              ? 'heatmap'
+              : prev.depthOverlay
             : 'final',
     }));
   }, []);
 
+  const triggerAiDepthForImage = useCallback(
+    async (imageInput: string, panels?: ReadonlyArray<ComicPanelRect>) => {
+      aiAbortRef.current?.abort();
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
+
+      const isMultiPanel = Boolean(panels && panels.length >= 2);
+      setAiDepthBusy(true);
+      setSceneError(null);
+      setAiDepthNote(
+        isMultiPanel
+          ? `Локальный расчёт независимой AI-глубины для ${panels!.length} кадров...`
+          : 'Локальный расчёт глубины (Depth Anything V2 Small)...',
+      );
+      try {
+        const result = await requestAiDepthEstimation(imageInput, controller.signal, panels);
+        if (controller.signal.aborted) return;
+        setInvertExternalDepth(false);
+        setSnapExternalDepth(true);
+        setCustomDepthMapUrl(result.depthDataUrl);
+        setDepthSource('ai-onnx');
+        const sec = (result.durationMs / 1000).toFixed(1);
+        const msg =
+          result.panelCount >= 2
+            ? `Раздельная AI-глубина готова для ${result.panelCount} кадров за ${sec} с · рамка комикса защищена.`
+            : `AI-глубина готова за ${sec} с (${result.width}×${result.height}) · мягкая защита краёв активна.`;
+        setAiDepthNote(msg);
+        if (result.panelCount >= 2) setComicNote(msg);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const msg = err instanceof Error ? err.message : 'Не удалось рассчитать AI-глубину';
+        setSceneError(msg);
+        setAiDepthNote(null);
+      } finally {
+        if (!controller.signal.aborted) {
+          setAiDepthBusy(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleRunAiDepth = useCallback(() => {
+    const panels =
+      state.comicMode !== 'off' && state.comicPanels.length >= 2 ? state.comicPanels : undefined;
+    void triggerAiDepthForImage(activeImageUrl, panels);
+  }, [activeImageUrl, state.comicMode, state.comicPanels, triggerAiDepthForImage]);
+
+  const handleSelectComicMode = useCallback(
+    (mode: ComicPlaybackMode) => {
+      setComicNote(null);
+      if (mode === 'off') {
+        setState((prev) => ({ ...prev, comicMode: 'off', comicActivePanel: -1 }));
+        return;
+      }
+
+      if (state.comicPanels.length >= 2) {
+        setState((prev) => ({ ...prev, comicMode: mode, pipelineMode: 'pom' }));
+        return;
+      }
+
+      // Try automatic panel detection on live pixels first; fall back to clean 2-panel vertical split
+      if (imageAssets) {
+        const det = detectComicPanels(
+          imageAssets.procRgba,
+          imageAssets.procWidth,
+          imageAssets.procHeight,
+        );
+        if (det.detected && det.panels.length >= 2) {
+          setComicNote(
+            `Автоматически найдено кадров: ${det.panels.length}. Нажмите «AI Глубина по кадрам» для раздельного объёма.`,
+          );
+          setState((prev) => ({
+            ...prev,
+            comicMode: mode,
+            comicLayout: 'auto',
+            comicPanels: det.panels,
+            comicActivePanel: -1,
+            pipelineMode: 'pom',
+          }));
+          return;
+        }
+      }
+
+      const fallbackPanels = buildPresetComicPanels('split-2-v', state.comicSplitRatio);
+      setComicNote('Явная рамка не найдена — применено деление 50/50 (можно сдвинуть линию раздела).');
+      setState((prev) => ({
+        ...prev,
+        comicMode: mode,
+        comicLayout: 'split-2-v',
+        comicPanels: fallbackPanels,
+        comicActivePanel: -1,
+        pipelineMode: 'pom',
+      }));
+    },
+    [imageAssets, state.comicPanels, state.comicSplitRatio],
+  );
+
+  const handleSelectComicLayout = useCallback(
+    (layout: ComicLayoutPreset) => {
+      if (layout === 'auto') {
+        if (imageAssets) {
+          const det = detectComicPanels(
+            imageAssets.procRgba,
+            imageAssets.procWidth,
+            imageAssets.procHeight,
+          );
+          if (det.detected && det.panels.length >= 2) {
+            setComicNote(`Авто-поиск нашёл ${det.panels.length} кадра комикса по границам.`);
+            setState((prev) => ({
+              ...prev,
+              comicLayout: 'auto',
+              comicPanels: det.panels,
+              comicActivePanel: -1,
+              comicMode: prev.comicMode === 'off' ? 'living-page' : prev.comicMode,
+              pipelineMode: 'pom',
+            }));
+            return;
+          }
+        }
+        const fallback = buildPresetComicPanels('split-2-v', state.comicSplitRatio);
+        setComicNote('Границы не найдены — применено деление «2 кадра ↕» (подправьте линию раздела).');
+        setState((prev) => ({
+          ...prev,
+          comicLayout: 'split-2-v',
+          comicPanels: fallback,
+          comicActivePanel: -1,
+          comicMode: prev.comicMode === 'off' ? 'living-page' : prev.comicMode,
+          pipelineMode: 'pom',
+        }));
+        return;
+      }
+
+      const panels = buildPresetComicPanels(layout, state.comicSplitRatio);
+      setComicNote(`Применена разметка: ${panels.length} кадра.`);
+      setState((prev) => ({
+        ...prev,
+        comicLayout: layout,
+        comicPanels: panels,
+        comicActivePanel: -1,
+        comicMode: prev.comicMode === 'off' ? 'living-page' : prev.comicMode,
+        pipelineMode: 'pom',
+      }));
+    },
+    [imageAssets, state.comicSplitRatio],
+  );
+
+  const handleChangeComicSplitRatio = useCallback((ratio: number) => {
+    setState((prev) => {
+      const layout: 'split-2-v' | 'split-2-h' =
+        prev.comicLayout === 'split-2-h' ? 'split-2-h' : 'split-2-v';
+      const panels = buildPresetComicPanels(layout, ratio);
+      return {
+        ...prev,
+        comicLayout: layout,
+        comicSplitRatio: ratio,
+        comicPanels: panels,
+        comicMode: prev.comicMode === 'off' ? 'living-page' : prev.comicMode,
+        pipelineMode: 'pom',
+      };
+    });
+  }, []);
+
+  const handleRunComicPerPanelDepth = useCallback(() => {
+    let panels = state.comicPanels;
+    if (panels.length < 2) {
+      panels = buildPresetComicPanels('split-2-v', state.comicSplitRatio);
+      setState((prev) => ({
+        ...prev,
+        comicLayout: 'split-2-v',
+        comicPanels: panels,
+        comicMode: prev.comicMode === 'off' ? 'living-page' : prev.comicMode,
+        pipelineMode: 'pom',
+      }));
+    }
+    void triggerAiDepthForImage(activeImageUrl, panels);
+  }, [activeImageUrl, state.comicPanels, state.comicSplitRatio, triggerAiDepthForImage]);
+
   const handleSelectScene = useCallback((sceneId: string) => {
     const preset = STUDIO_SCENES.find((s) => s.id === sceneId);
     if (!preset) return;
+    aiAbortRef.current?.abort();
+    setAiDepthBusy(false);
+    setAiDepthNote(null);
+    setComicNote(null);
     setCustomImageUrl(null);
     setCustomTitle(null);
     setCustomNote(null);
     setCustomBlueprint(null);
     setCustomDepthMapUrl(null);
     setCustomCleanPlateUrl(null);
+    setDepthSource(preset.depthMapUrl ? 'ai-onnx' : 'blueprint');
     setInvertExternalDepth(false);
     setSnapExternalDepth(true);
     setState((prev) => ({
       ...prev,
       sceneId: preset.id,
+      moodPresetId: preset.defaultParallaxStrength ? 'soft-volume' : null,
       motionPreset: preset.defaultMotion,
       atmosphere: preset.defaultAtmosphere,
+      parallaxStrength: preset.defaultParallaxStrength ?? 0.34,
+      lightRays: preset.defaultLightRays ?? 0.18,
+      ambientSway: preset.defaultAmbientSway ?? 0.16,
+      effects: preset.effects ?? [],
+      effectsBypass: false,
       convergence: preset.defaultConvergence,
       foregroundCut: preset.defaultForegroundCut,
       midgroundCut: preset.defaultMidgroundCut,
       depthContrast: 1.0,
+      comicMode: preset.defaultComicMode ?? 'off',
+      comicLayout: 'auto',
+      comicPanels: preset.comicPanels ?? [],
+      comicActivePanel: -1,
     }));
   }, []);
 
-  const handleUploadImage = useCallback((file: File) => {
-    readFileAsDataUrl(file)
-      .then((dataUrl) => {
-        setCustomImageUrl(dataUrl);
-        setCustomTitle(file.name.replace(/\.[^.]+$/, '') || 'Пользовательское фото');
-        setCustomNote(
-          'Локальная перспектива + RGB Guided Filter. Загрузите внешнюю карту глубины PNG, чистый фон Clean Plate или настройте рецепт JSON.',
-        );
-        setCustomBlueprint({
-          horizonY: 0.42,
-          groundSlope: 0.42,
-          edgeWeight: 0.1,
-          regions: [],
+  const handleUploadImage = useCallback(
+    (file: File) => {
+      readFileAsDataUrl(file)
+        .then(async (dataUrl) => {
+          const probeAssets = await prepareImageAssets(dataUrl);
+          const comicDet = detectComicPanels(
+            probeAssets.procRgba,
+            probeAssets.procWidth,
+            probeAssets.procHeight,
+          );
+          const isComic = comicDet.detected && comicDet.panels.length >= 2;
+
+          setCustomImageUrl(dataUrl);
+          setCustomTitle(file.name.replace(/\.[^.]+$/, '') || 'Пользовательское фото');
+          setCustomNote(
+            isComic
+              ? `Автоматически найдено ${comicDet.panels.length} кадра комикса — включён режим «Живая страница» с раздельной AI-глубиной.`
+              : 'Локальная AI-глубина Depth Anything V2 готова. Для авторского композитинга VFX используйте JSON-манифест или CLI-инструменты.',
+          );
+          setComicNote(
+            isComic
+              ? `Обнаружен комикс (${comicDet.panels.length} кадра) — рассчитана независимая AI-глубина.`
+              : null,
+          );
+          setCustomBlueprint({
+            horizonY: 0.42,
+            groundSlope: 0.42,
+            edgeWeight: 0.08,
+            regions: [],
+          });
+          setCustomDepthMapUrl(null);
+          setCustomCleanPlateUrl(null);
+          setDepthSource('blueprint');
+          setState((prev) => ({
+            ...prev,
+            pipelineMode: 'pom',
+            motionPreset: 'breathe',
+            parallaxStrength: 0.28,
+            dofAmount: 0.16,
+            speed: 0.85,
+            atmosphere: 'none',
+            lightRays: 0,
+            ambientSway: 0,
+            depthContrast: 0.94,
+            inpaintMode: 'multipass',
+            isPlaying: true,
+            moodPresetId: null,
+            frameAspect: 'original',
+            effects: [],
+            effectsBypass: false,
+            convergence: 0.62,
+            foregroundCut: 0.72,
+            midgroundCut: 0.36,
+            comicMode: isComic ? 'living-page' : 'off',
+            comicLayout: 'auto',
+            comicPanels: isComic ? comicDet.panels : [],
+            comicActivePanel: -1,
+          }));
+          // Immediately kick off local Depth Anything V2 Small ONNX estimation (per-panel if comic!)
+          void triggerAiDepthForImage(dataUrl, isComic ? comicDet.panels : undefined);
+        })
+        .catch((err) => {
+          setSceneError(err instanceof Error ? err.message : 'Ошибка загрузки файла');
         });
-        setCustomDepthMapUrl(null);
-        setCustomCleanPlateUrl(null);
-      })
-      .catch((err) => {
-        setSceneError(err instanceof Error ? err.message : 'Ошибка загрузки файла');
-      });
-  }, []);
+    },
+    [triggerAiDepthForImage],
+  );
 
   const handleUploadDepthMap = useCallback((file: File) => {
     readFileAsDataUrl(file)
       .then((dataUrl) => {
         setCustomDepthMapUrl(dataUrl);
+        setDepthSource('external-png');
+        setAiDepthNote('Загружена внешняя Ч/Б карта глубины PNG + RGB Guided Filter.');
       })
       .catch((err) => {
         setSceneError(err instanceof Error ? err.message : 'Ошибка чтения карты глубины');
@@ -410,7 +837,6 @@ export default function App() {
         };
       }
 
-      // Accept either a full Scene Manifest or a standalone SceneDepthBlueprint
       if (parsed && typeof parsed === 'object' && 'blueprint' in parsed) {
         const res = parseAndValidateSceneManifest(parsed);
         if (!res.ok) return res;
@@ -419,6 +845,7 @@ export default function App() {
         setCustomTitle(m.title);
         setCustomNote(m.cinematographyNote);
         setCustomDepthMapUrl(m.depthMapUrl ?? null);
+        setDepthSource(m.depthMapUrl ? 'external-png' : 'blueprint');
         if (m.cleanPlateUrl) setCustomCleanPlateUrl(m.cleanPlateUrl);
         setState((prev) => ({
           ...prev,
@@ -427,6 +854,10 @@ export default function App() {
           convergence: m.defaultConvergence,
           foregroundCut: m.defaultForegroundCut,
           midgroundCut: m.defaultMidgroundCut,
+          ...(m.defaultParallaxStrength ? { parallaxStrength: m.defaultParallaxStrength } : {}),
+          ...(m.comicPanels ? { comicPanels: m.comicPanels } : {}),
+          ...(m.defaultComicMode ? { comicMode: m.defaultComicMode } : {}),
+          effects: m.effects ?? [],
         }));
         return { ok: true };
       }
@@ -434,6 +865,7 @@ export default function App() {
       const bpRes = parseAndValidateBlueprint(parsed);
       if (!bpRes.ok) return bpRes;
       setCustomDepthMapUrl(null);
+      setDepthSource('blueprint');
       setCustomBlueprint(bpRes.blueprint);
       return { ok: true };
     },
@@ -458,6 +890,7 @@ export default function App() {
       const now = performance.now();
       if (commit || now - brushThrottleRef.current > 90) {
         brushThrottleRef.current = now;
+        setDepthSource('painted');
         setDepthRevision((r) => r + 1);
       }
     },
@@ -467,6 +900,8 @@ export default function App() {
   const handleResetDepth = useCallback(() => {
     if (!imageAssets) return;
     setCustomDepthMapUrl(null);
+    setAiDepthNote(null);
+    setDepthSource('blueprint');
     depthBufferRef.current = generateInitialDepth(imageAssets, activeBlueprint);
     setState((prev) => ({ ...prev, depthContrast: 1.0 }));
     setDepthRevision((r) => r + 1);
@@ -516,6 +951,7 @@ export default function App() {
         <ParallaxViewport
           ref={viewportRef}
           state={state}
+          blueprint={activeBlueprint}
           dockCollapsed={dockCollapsed}
           imageAssets={imageAssets}
           ldiAssets={ldiAssets}
@@ -529,6 +965,16 @@ export default function App() {
             <p className="font-mono text-xs text-[#C7CDD8]">
               Синтез карты глубины и LDI-слоёв...
             </p>
+          </div>
+        )}
+
+        {/* Clean non-blocking AI Depth progress notice */}
+        {aiDepthBusy && !loadingScene && (
+          <div
+            role="status"
+            className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-[#E59838]/35 bg-[#161922] px-4 py-2 text-xs text-[#F4B867]"
+          >
+            {aiDepthNote || 'Расчёт карты глубины Depth Anything V2 (локально)...'}
           </div>
         )}
 
@@ -556,18 +1002,37 @@ export default function App() {
           scenes={STUDIO_SCENES}
           activeSceneTitle={activeSceneTitle}
           cinematographyNote={activeNote}
+          depthSource={depthSource}
+          aiDepthBusy={aiDepthBusy}
+          aiDepthNote={aiDepthNote}
+          comicNote={comicNote}
           ldiAssets={ldiAssets}
           collapsed={dockCollapsed}
           hasExternalDepth={Boolean(effectiveDepthMapUrl)}
           hasCleanPlate={Boolean(effectiveCleanPlateUrl)}
+          timelineSec={timelineSec}
+          hasModifiedEffects={
+            state.effectsBypass ||
+            JSON.stringify(state.effects) !== JSON.stringify(activePreset.effects ?? [])
+          }
           onToggleCollapse={() => setDockCollapsed((c) => !c)}
           onUpdateState={updateState}
+          onScrubTime={handleScrubTime}
+          onToggleEffectLayer={handleToggleEffectLayer}
+          onUpdateEffectOpacity={handleUpdateEffectOpacity}
+          onResetEffects={handleResetEffects}
           onSelectScene={handleSelectScene}
+          onRunAiDepth={handleRunAiDepth}
+          onSelectComicMode={handleSelectComicMode}
+          onSelectComicLayout={handleSelectComicLayout}
+          onChangeComicSplitRatio={handleChangeComicSplitRatio}
+          onRunComicPerPanelDepth={handleRunComicPerPanelDepth}
           onUploadImage={handleUploadImage}
           onUploadDepthMap={handleUploadDepthMap}
           onUploadCleanPlate={handleUploadCleanPlate}
           onClearCleanPlate={() => setCustomCleanPlateUrl(null)}
           onOpenRecipe={() => setRecipeOpen(true)}
+          onOpenTechniques={() => setTechniquesOpen(true)}
           onResetDepth={handleResetDepth}
           onRecomputeLdi={handleRecomputeLdi}
         />
@@ -583,7 +1048,10 @@ export default function App() {
         onClose={() => setRecipeOpen(false)}
         onApplyJson={handleApplyRecipeJson}
         onUploadDepthMap={handleUploadDepthMap}
-        onClearDepthMap={() => setCustomDepthMapUrl(null)}
+        onClearDepthMap={() => {
+          setCustomDepthMapUrl(null);
+          setDepthSource('blueprint');
+        }}
         onToggleInvertDepth={setInvertExternalDepth}
         onToggleSnapDepth={setSnapExternalDepth}
         onUploadCleanPlate={handleUploadCleanPlate}
@@ -599,7 +1067,17 @@ export default function App() {
       <ExportModal
         open={exportOpen}
         sceneTitle={activeSceneTitle}
+        frameAspect={state.frameAspect}
+        sourceAspect={imageAssets?.aspectRatio ?? activePreset.aspectRatio}
+        comicMode={state.comicMode}
+        comicPanelCount={state.comicPanels.length}
         onClose={() => setExportOpen(false)}
+        onRecordMp4={(durationSec, onProgress) => {
+          if (!viewportRef.current) {
+            return Promise.reject(new Error('Viewport не готов'));
+          }
+          return viewportRef.current.recordLoopMp4(durationSec, onProgress);
+        }}
         onRecordWebm={(durationSec, onProgress) => {
           if (!viewportRef.current) {
             return Promise.reject(new Error('Viewport не готов'));

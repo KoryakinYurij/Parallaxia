@@ -1,23 +1,32 @@
 import React, { useRef } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronUp,
   Code2,
+  Cpu,
+  Eye,
+  EyeOff,
   ImagePlus,
   Layers,
   Pause,
   Play,
   RotateCcw,
+  SplitSquareHorizontal,
   Upload,
 } from 'lucide-react';
 import type { ComputedLdiAssets } from '../engine/imageProcessor';
 import type {
-  AtmosphereMode,
   CameraMotionPreset,
+  ComicLayoutPreset,
+  ComicPlaybackMode,
   DepthBrushTool,
+  DepthSourceKind,
   DepthViewOverlay,
+  FrameAspectPreset,
   InpaintAlgorithm,
   RenderPipelineMode,
+  SceneEffectLayer,
   StudioScenePreset,
   StudioState,
 } from '../engine/types';
@@ -27,36 +36,65 @@ interface BottomDockProps {
   scenes: StudioScenePreset[];
   activeSceneTitle: string;
   cinematographyNote: string;
+  depthSource: DepthSourceKind;
+  aiDepthBusy: boolean;
+  aiDepthNote: string | null;
+  comicNote: string | null;
   ldiAssets: ComputedLdiAssets | null;
   collapsed: boolean;
   hasExternalDepth: boolean;
   hasCleanPlate: boolean;
+  timelineSec: number;
+  hasModifiedEffects: boolean;
   onToggleCollapse: () => void;
   onUpdateState: (patch: Partial<StudioState>) => void;
+  onScrubTime: (timeSec: number) => void;
+  onToggleEffectLayer: (effectId: string) => void;
+  onUpdateEffectOpacity: (effectId: string, opacity: number) => void;
+  onResetEffects: () => void;
   onSelectScene: (sceneId: string) => void;
+  onRunAiDepth: () => void;
+  onSelectComicMode: (mode: ComicPlaybackMode) => void;
+  onSelectComicLayout: (layout: ComicLayoutPreset) => void;
+  onChangeComicSplitRatio: (ratio: number) => void;
+  onRunComicPerPanelDepth: () => void;
   onUploadImage: (file: File) => void;
   onUploadDepthMap: (file: File) => void;
   onUploadCleanPlate: (file: File) => void;
   onClearCleanPlate: () => void;
   onOpenRecipe: () => void;
+  onOpenTechniques: () => void;
   onResetDepth: () => void;
   onRecomputeLdi: () => void;
 }
 
-const MOTION_OPTIONS: ReadonlyArray<{ id: CameraMotionPreset; label: string }> = [
-  { id: 'orbit', label: 'Орбита' },
-  { id: 'dolly-zoom', label: 'Долли-зум' },
-  { id: 'truck', label: 'Проезд' },
-  { id: 'ken-burns', label: 'Кен Бёрнс' },
-  { id: 'breathe', label: 'Дыхание' },
-  { id: 'pointer', label: 'Курсор' },
+const COMIC_MODE_OPTIONS: ReadonlyArray<{ id: ComicPlaybackMode; label: string }> = [
+  { id: 'off', label: 'Выкл (1 сцена)' },
+  { id: 'living-page', label: 'Живая страница' },
+  { id: 'cinema-tour', label: 'Кино-комикс' },
 ];
 
-const ATMOSPHERE_OPTIONS: ReadonlyArray<{ id: AtmosphereMode; label: string }> = [
-  { id: 'none', label: 'Нет' },
-  { id: 'dust', label: 'Пыль' },
-  { id: 'mist', label: 'Туман' },
-  { id: 'rain', label: 'Дождь' },
+const COMIC_LAYOUT_OPTIONS: ReadonlyArray<{ id: ComicLayoutPreset; label: string }> = [
+  { id: 'auto', label: 'Авто-поиск' },
+  { id: 'split-2-v', label: '2 кадра ↕' },
+  { id: 'split-2-h', label: '2 кадра ↔' },
+  { id: 'split-3-v', label: '3 кадра ↕' },
+];
+
+const ASPECT_OPTIONS: ReadonlyArray<{ id: FrameAspectPreset; label: string }> = [
+  { id: 'original', label: 'Авто' },
+  { id: '9:16', label: '9:16' },
+  { id: '1:1', label: '1:1' },
+  { id: '16:9', label: '16:9' },
+];
+
+const MOTION_OPTIONS: ReadonlyArray<{ id: CameraMotionPreset; label: string }> = [
+  { id: 'breathe', label: 'Дыхание' },
+  { id: 'ken-burns', label: 'Наезд' },
+  { id: 'orbit', label: 'Орбита' },
+  { id: 'truck', label: 'Проезд' },
+  { id: 'dolly-zoom', label: 'Долли-зум' },
+  { id: 'pointer', label: 'Курсор' },
 ];
 
 const PIPELINE_OPTIONS: ReadonlyArray<{ id: RenderPipelineMode; label: string }> = [
@@ -76,6 +114,7 @@ const OVERLAY_OPTIONS: ReadonlyArray<{ id: DepthViewOverlay; label: string }> = 
   { id: 'grayscale', label: 'Ч/Б глубина' },
   { id: 'heatmap', label: 'Теплокарта' },
   { id: 'split', label: 'До / После' },
+  { id: 'masks', label: 'Маски / Зоны' },
 ];
 
 const BRUSH_OPTIONS: ReadonlyArray<{ id: DepthBrushTool; label: string }> = [
@@ -83,6 +122,52 @@ const BRUSH_OPTIONS: ReadonlyArray<{ id: DepthBrushTool; label: string }> = [
   { id: 'far', label: 'Дальше (Чёрный)' },
   { id: 'smooth', label: 'Сгладить' },
 ];
+
+const DEPTH_SOURCE_LABELS: Record<DepthSourceKind, string> = {
+  'ai-onnx': 'Depth Anything V2 AI',
+  blueprint: 'Blueprint + Guided Filter',
+  'external-png': 'Внешняя PNG + Guided',
+  painted: 'Правка кистью',
+};
+
+function getEffectTypeMeta(fx: SceneEffectLayer): { shortLabel: string; accentCls: string } {
+  switch (fx.type) {
+    case 'volumetric-fog':
+      return { shortLabel: 'Туман', accentCls: 'text-[#7DD3FC]' };
+    case 'god-rays':
+      return { shortLabel: 'Лучи', accentCls: 'text-[#FEF08A]' };
+    case 'point-light':
+      return { shortLabel: 'Свет', accentCls: 'text-[#FDBA74]' };
+    case 'flow-motion':
+      return { shortLabel: 'Поток', accentCls: 'text-[#E9D5FF]' };
+    case 'custom-canvas':
+      return { shortLabel: 'Холст', accentCls: 'text-[#5EEAD4]' };
+    case 'puppet-sway':
+      return { shortLabel: 'Маятник', accentCls: 'text-[#F9A8D4]' };
+    case 'depth-particles':
+      return {
+        shortLabel:
+          fx.preset === 'embers'
+            ? 'Искры'
+            : fx.preset === 'snow'
+              ? 'Снег'
+              : fx.preset === 'rain'
+                ? 'Дождь'
+                : fx.preset === 'petals'
+                  ? 'Листья'
+                  : 'Пыльца',
+        accentCls: 'text-[#86EFAC]',
+      };
+  }
+}
+
+function getEffectConfinementTag(fx: SceneEffectLayer): string | null {
+  if (fx.maskUrl) return 'SlimSAM';
+  if (fx.polygon && fx.polygon.length >= 3) return 'Полигон';
+  if (fx.emitter) return 'Эмиттер';
+  if (fx.rect) return 'Зона';
+  return null;
+}
 
 interface SliderControlProps {
   id: string;
@@ -106,7 +191,7 @@ function SliderControl({
   onChange,
 }: SliderControlProps) {
   return (
-    <div className="flex flex-col gap-1.5 min-w-[120px]">
+    <div className="flex flex-col gap-1 min-w-0">
       <div className="flex items-center justify-between gap-2 text-xs">
         <label htmlFor={id} className="text-[#9AA4B4] whitespace-nowrap">
           {label}
@@ -132,18 +217,34 @@ export function BottomDock({
   scenes,
   activeSceneTitle,
   cinematographyNote,
+  depthSource,
+  aiDepthBusy,
+  aiDepthNote,
+  comicNote,
   ldiAssets,
   collapsed,
   hasExternalDepth,
   hasCleanPlate,
+  timelineSec,
+  hasModifiedEffects,
   onToggleCollapse,
   onUpdateState,
+  onScrubTime,
+  onToggleEffectLayer,
+  onUpdateEffectOpacity,
+  onResetEffects,
   onSelectScene,
+  onRunAiDepth,
+  onSelectComicMode,
+  onSelectComicLayout,
+  onChangeComicSplitRatio,
+  onRunComicPerPanelDepth,
   onUploadImage,
   onUploadDepthMap,
   onUploadCleanPlate,
   onClearCleanPlate,
   onOpenRecipe,
+  onOpenTechniques,
   onResetDepth,
   onRecomputeLdi,
 }: BottomDockProps) {
@@ -159,12 +260,14 @@ export function BottomDock({
     }
   };
 
-  const dockTab = state.activeTab === 'techniques' ? 'scene' : state.activeTab;
+  const dockTab =
+    state.activeTab === 'techniques' || state.activeTab === 'masks' ? 'scene' : state.activeTab;
+  const activeEffectCount = state.effects.filter((fx) => fx.enabled !== false).length;
 
   return (
     <div
-      className={`pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center px-3 sm:px-5 pb-3 transition-transform duration-200 ease-out ${
-        collapsed ? 'translate-y-[calc(100%-36px)]' : 'translate-y-0'
+      className={`pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center px-3 sm:px-5 pb-2.5 transition-transform duration-200 ease-out ${
+        collapsed ? 'translate-y-[calc(100%-34px)]' : 'translate-y-0'
       }`}
     >
       {/* Attached Collapse / Expand Tab */}
@@ -172,23 +275,23 @@ export function BottomDock({
         type="button"
         onClick={onToggleCollapse}
         aria-expanded={!collapsed}
-        className="pointer-events-auto flex items-center gap-1.5 rounded-t-md border border-b-0 border-white/[0.1] bg-[#131720] px-3.5 py-1.5 text-xs font-medium text-[#B8C0CE] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+        className="pointer-events-auto flex items-center gap-1.5 rounded-t-md border border-b-0 border-white/[0.1] bg-[#131720] px-3.5 py-1 text-xs font-medium text-[#B8C0CE] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
       >
         {collapsed ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-        <span>{collapsed ? 'Открыть панель (H)' : 'Скрыть панель (H)'}</span>
+        <span>{collapsed ? 'Открыть монитор (H)' : 'Скрыть монитор (H)'}</span>
       </button>
 
       {/* Main Dock Surface (Solid opaque dark studio surface — zero backdrop-filter over WebGL) */}
       <section
-        aria-label="Панель управления 2.5D сценой"
-        className="pointer-events-auto w-full max-w-[1160px] rounded-xl border border-white/[0.1] bg-[#131720] px-4 py-3 shadow-2xl"
+        aria-label="Режиссёрский монитор и инспектор слоёв эффектов"
+        className="pointer-events-auto w-full max-w-[1400px] rounded-xl border border-white/[0.1] bg-[#131720] px-3 py-2.5 shadow-2xl"
       >
-        {/* SCENE & CAMERA TAB */}
+        {/* DIRECTOR'S MONITOR & SCENE FX LAYER INSPECTOR (Финал / Маски и FX) */}
         {dockTab === 'scene' && (
-          <div className="flex flex-col gap-2.5">
-            {/* Row 1: Auto-Discovered Scene Selector + Upload + JSON Recipe (Single Row on Desktop) */}
-            <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5 border-b border-white/[0.07] pb-2.5">
-              <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
+          <div className="flex flex-col gap-2">
+            {/* Row 1: Scene Selector + Aspect Crop + Before/After + Upload + JSON + Techniques */}
+            <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2">
+              <div className="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar">
                 {scenes.map((sc) => {
                   const selected = sc.id === state.sceneId;
                   return (
@@ -196,7 +299,7 @@ export function BottomDock({
                       key={sc.id}
                       type="button"
                       onClick={() => onSelectScene(sc.id)}
-                      className={`group flex items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors cursor-pointer shrink-0 ${
+                      className={`group flex items-center gap-1.5 rounded-md border px-1.5 py-1 text-left transition-colors cursor-pointer shrink-0 ${
                         selected
                           ? 'border-[#E59838] bg-[#1C222F] text-white'
                           : 'border-white/[0.08] bg-[#171B24] text-[#9AA4B4] hover:border-white/20 hover:text-white'
@@ -206,9 +309,9 @@ export function BottomDock({
                         src={sc.imageUrl}
                         alt={sc.title}
                         referrerPolicy="no-referrer"
-                        className="h-6 w-10 rounded object-cover bg-[#0B0D10]"
+                        className="h-5 w-5 rounded-sm object-cover bg-[#0B0D10]"
                       />
-                      <span className="text-xs font-medium whitespace-nowrap pr-1">
+                      <span className="text-[11px] font-medium whitespace-nowrap">
                         {sc.title}
                       </span>
                     </button>
@@ -216,7 +319,43 @@ export function BottomDock({
                 })}
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
+                <div
+                  role="group"
+                  aria-label="Формат кадра"
+                  className="flex items-center gap-0.5 rounded-md bg-[#0D1016] p-0.5 border border-white/[0.06]"
+                >
+                  {ASPECT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onUpdateState({ frameAspect: opt.id })}
+                      className={`rounded px-1.5 py-1 text-[11px] font-mono tabular-nums transition-colors cursor-pointer whitespace-nowrap ${
+                        state.frameAspect === opt.id
+                          ? 'bg-[#252C3B] text-white'
+                          : 'text-[#8F98A8] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onUpdateState({ effectsBypass: !state.effectsBypass })}
+                  aria-pressed={state.effectsBypass}
+                  title="Сравнить исходное фото (До) и скомпонованные слои VFX (После)"
+                  className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    state.effectsBypass
+                      ? 'border-[#E59838] bg-[#E59838] text-[#0B0D10]'
+                      : 'border-white/[0.12] bg-[#1A1F2B] text-[#E4E8F0] hover:border-[#E59838]/60 hover:text-white'
+                  }`}
+                >
+                  <SplitSquareHorizontal className="h-3.5 w-3.5" />
+                  <span>{state.effectsBypass ? 'До (исходник)' : 'До / После'}</span>
+                </button>
+
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -228,140 +367,475 @@ export function BottomDock({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#1A1F2B] px-3 py-1.5 text-xs font-medium text-[#E4E8F0] hover:bg-[#232A39] transition-colors cursor-pointer whitespace-nowrap"
+                  className="flex items-center gap-1 rounded-md border border-white/[0.12] bg-[#1A1F2B] px-2 py-1.5 text-xs font-medium text-[#E4E8F0] hover:bg-[#232A39] transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  <span>Загрузить</span>
+                  <span>Фото</span>
                 </button>
                 <button
                   type="button"
                   onClick={onOpenRecipe}
-                  className="flex items-center gap-1.5 rounded-md border border-[#E59838]/40 bg-[#251E15] px-3 py-1.5 text-xs font-medium text-[#F4B867] hover:bg-[#31271A] transition-colors cursor-pointer whitespace-nowrap"
+                  aria-label="Открыть манифест JSON"
+                  title="Манифест сцены (JSON)"
+                  className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#171B24] px-2 py-1.5 text-xs font-medium text-[#9AA4B4] hover:text-white hover:border-white/20 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Code2 className="h-3.5 w-3.5" />
-                  <span>Рецепт JSON</span>
+                  <span>JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenTechniques}
+                  aria-label="Открыть справочник методик VFX"
+                  title="Справочник методик композитинга"
+                  className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#171B24] px-2 py-1.5 text-xs font-medium text-[#9AA4B4] hover:text-white hover:border-white/20 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <BookOpen className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">Методики</span>
                 </button>
               </div>
             </div>
 
-            {/* Row 2: Camera Motion + Play/Pause + Atmosphere */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex min-w-0 max-w-full items-center gap-2">
+            {/* Row 2: Director's Playback Transport (Play/Pause + Timeline Scrubber) & Camera Rig */}
+            <div className="flex flex-wrap xl:flex-nowrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2">
+              <div className="flex items-center gap-2.5 min-w-[240px] flex-1 max-w-[330px]">
                 <button
                   type="button"
                   onClick={() => onUpdateState({ isPlaying: !state.isPlaying })}
-                  aria-label={state.isPlaying ? 'Пауза анимации' : 'Воспроизвести анимацию'}
-                  className="flex h-8 w-8 items-center justify-center rounded-md border border-white/[0.12] bg-[#1A1F2B] text-[#F5F7FA] hover:border-[#E59838] transition-colors cursor-pointer shrink-0"
+                  aria-label={state.isPlaying ? 'Пауза воспроизведения' : 'Воспроизвести сцену'}
+                  className="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.12] bg-[#1A1F2B] text-[#F5F7FA] hover:border-[#E59838] transition-colors cursor-pointer shrink-0"
                 >
                   {state.isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                 </button>
 
+                <div className="flex flex-1 items-center gap-2">
+                  <label htmlFor="director-timeline-scrubber" className="sr-only">
+                    Таймлайн кадра (секунды)
+                  </label>
+                  <input
+                    id="director-timeline-scrubber"
+                    type="range"
+                    min={0}
+                    max={8}
+                    step={0.05}
+                    value={Math.min(8, Math.max(0, timelineSec))}
+                    onChange={(e) => onScrubTime(parseFloat(e.target.value))}
+                    className="studio-slider flex-1"
+                  />
+                  <span
+                    data-testid="timeline-readout"
+                    className="font-mono text-[11px] tabular-nums text-[#DCE2EC] whitespace-nowrap w-[78px] text-right"
+                  >
+                    {timelineSec.toFixed(1)}s / 8.0s
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-3.5 shrink-0">
                 <div
                   role="group"
                   aria-label="Траектория камеры"
-                  className="flex min-w-0 items-center gap-1 rounded-lg bg-[#0D1016] p-1 border border-white/[0.06] overflow-x-auto"
+                  className="flex items-center gap-0.5 rounded-md bg-[#0D1016] p-0.5 border border-white/[0.06] overflow-x-auto"
                 >
                   {MOTION_OPTIONS.map((m) => (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => onUpdateState({ motionPreset: m.id })}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`rounded px-2 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                         state.motionPreset === m.id
-                          ? 'bg-[#E59838] text-[#0B0D10]'
-                          : 'text-[#9AA4B4] hover:text-white'
+                          ? 'bg-[#252C3B] text-white'
+                          : 'text-[#8F98A8] hover:text-white'
                       }`}
                     >
                       {m.label}
                     </button>
                   ))}
                 </div>
+
+                <div className="grid grid-cols-4 gap-4 w-[480px] hidden lg:grid">
+                  <SliderControl
+                    id="slider-parallax"
+                    label="Параллакс"
+                    value={state.parallaxStrength}
+                    min={0.1}
+                    max={1.0}
+                    step={0.02}
+                    displayValue={`${Math.round(state.parallaxStrength * 100)}%`}
+                    onChange={(v) => onUpdateState({ parallaxStrength: v })}
+                  />
+                  <SliderControl
+                    id="slider-convergence"
+                    label="Фокус"
+                    value={state.convergence}
+                    min={0.1}
+                    max={0.9}
+                    step={0.02}
+                    displayValue={`${Math.round(state.convergence * 100)}%`}
+                    onChange={(v) => onUpdateState({ convergence: v })}
+                  />
+                  <SliderControl
+                    id="slider-dof"
+                    label="Боке DoF"
+                    value={state.dofAmount}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    displayValue={`${Math.round(state.dofAmount * 100)}%`}
+                    onChange={(v) => onUpdateState({ dofAmount: v })}
+                  />
+                  <SliderControl
+                    id="slider-speed"
+                    label="Скорость"
+                    value={state.speed}
+                    min={0.2}
+                    max={2.0}
+                    step={0.1}
+                    displayValue={`${state.speed.toFixed(1)}×`}
+                    onChange={(v) => onUpdateState({ speed: v })}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Row 3: Scene FX Layer Inspector (Agent-Authored Z-Occluded Layers) */}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-[#C7CDD8]">
+                  <span className="font-medium text-[#F5F7FA]">Инспектор слоёв FX</span>
+                  <span aria-hidden="true" className="text-[#6B7485]">·</span>
+                  <span
+                    data-testid="fx-active-count"
+                    className="font-mono tabular-nums text-[#9AA4B4]"
+                  >
+                    {state.effectsBypass
+                      ? `Сравнение «До» (${state.effects.length} скрыто)`
+                      : `${activeEffectCount} / ${state.effects.length} активно`}
+                  </span>
+                  {hasModifiedEffects && (
+                    <>
+                      <span aria-hidden="true" className="text-[#6B7485]">·</span>
+                      <button
+                        type="button"
+                        onClick={onResetEffects}
+                        className="text-xs font-medium text-[#E59838] hover:text-[#F4B867] transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Сбросить слои
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 text-[#8F98A8] min-w-0">
+                  <span
+                    className="truncate max-w-[460px] hidden md:inline"
+                    title={aiDepthNote || cinematographyNote}
+                  >
+                    <span className="text-[#DCE2EC]">{activeSceneTitle}</span>
+                    <span aria-hidden="true" className="mx-1.5">·</span>
+                    <span>{aiDepthNote || cinematographyNote}</span>
+                  </span>
+                  <span aria-hidden="true" className="hidden md:inline text-[#6B7485]">·</span>
+                  <span className="font-mono text-[11px] tabular-nums whitespace-nowrap">
+                    {DEPTH_SOURCE_LABELS[depthSource]}
+                    {hasCleanPlate ? ' · Clean Plate' : ''}
+                  </span>
+                </div>
+              </div>
+
+              {state.effects.length > 0 ? (
+                <div
+                  data-testid="fx-layer-inspector"
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-[154px] overflow-y-auto studio-scroll pr-0.5"
+                >
+                  {state.effects.map((fx) => {
+                    const visible = fx.enabled !== false && !state.effectsBypass;
+                    const opacity = fx.opacity ?? 0.7;
+                    const typeMeta = getEffectTypeMeta(fx);
+                    const confinement = getEffectConfinementTag(fx);
+                    return (
+                      <div
+                        key={fx.id}
+                        className={`flex items-center gap-2 rounded-md border px-2 py-1 transition-colors ${
+                          visible
+                            ? 'border-white/[0.08] bg-[#171C26]'
+                            : 'border-white/[0.05] bg-[#10131B] opacity-65'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onToggleEffectLayer(fx.id)}
+                          aria-pressed={visible}
+                          aria-label={
+                            visible ? `Скрыть слой «${fx.label}»` : `Показать слой «${fx.label}»`
+                          }
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded border transition-colors cursor-pointer ${
+                            visible
+                              ? 'border-[#E59838]/45 bg-[#231D15] text-[#F4B867] hover:bg-[#2E261B]'
+                              : 'border-white/[0.08] bg-[#141821] text-[#6F7888] hover:text-white'
+                          }`}
+                        >
+                          {visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                        </button>
+
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className="truncate text-[11px] font-medium text-[#ECEFF4]"
+                              title={fx.label}
+                            >
+                              {fx.label}
+                            </span>
+                            <span className="font-mono text-[10px] tabular-nums text-[#8F98A8] whitespace-nowrap shrink-0">
+                              z {fx.depthRange[0].toFixed(2)}–{fx.depthRange[1].toFixed(2)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <span className="flex items-center gap-1 text-[10px] text-[#8F98A8] whitespace-nowrap shrink-0">
+                              <span className={`font-medium ${typeMeta.accentCls}`}>
+                                {typeMeta.shortLabel}
+                              </span>
+                              {confinement && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{confinement}</span>
+                                </>
+                              )}
+                            </span>
+
+                            <label htmlFor={`fx-opacity-${fx.id}`} className="sr-only">
+                              Интенсивность слоя {fx.label}
+                            </label>
+                            <input
+                              id={`fx-opacity-${fx.id}`}
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.02}
+                              disabled={!visible}
+                              value={opacity}
+                              onChange={(e) =>
+                                onUpdateEffectOpacity(fx.id, parseFloat(e.target.value))
+                              }
+                              className="studio-slider flex-1 disabled:opacity-35"
+                            />
+                            <span className="font-mono text-[10px] tabular-nums text-[#C7CDD8] w-[28px] text-right shrink-0">
+                              {Math.round(opacity * 100)}%
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.07] bg-[#10131B] px-3 py-2 text-xs text-[#9AA4B4]">
+                  <span>
+                    У этой фотографии пока нет авторских слоёв VFX — добавьте их в JSON-манифест
+                    или используйте CLI-анализ (analyze-photo + extract-mask).
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={aiDepthBusy}
+                      onClick={onRunAiDepth}
+                      className="flex items-center gap-1.5 rounded-md border border-[#E59838]/50 bg-[#251E15] px-2.5 py-1 text-xs font-medium text-[#F4B867] hover:bg-[#31271A] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Cpu className="h-3.5 w-3.5" />
+                      <span>{aiDepthBusy ? 'Расчёт AI...' : 'AI Глубина'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenRecipe}
+                      className="rounded-md border border-white/[0.12] bg-[#1A1F2B] px-2.5 py-1 text-xs font-medium text-[#E4E8F0] hover:bg-[#232A39] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Открыть JSON
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* COMIC MULTI-PANEL TAB */}
+        {dockTab === 'comic' && (
+          <div className="flex flex-col gap-2.5">
+            {/* Row 1: Playback Mode + Auto/Manual Panel Layout */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onUpdateState({ isPlaying: !state.isPlaying })}
+                  aria-label={state.isPlaying ? 'Пауза анимации' : 'Воспроизвести анимацию'}
+                  className="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.12] bg-[#1A1F2B] text-[#F5F7FA] hover:border-[#E59838] transition-colors cursor-pointer shrink-0"
+                >
+                  {state.isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                </button>
+                <span className="text-xs text-[#8F98A8] whitespace-nowrap">Режим комикса</span>
+                <div
+                  role="group"
+                  aria-label="Режим анимации комикса"
+                  className="flex items-center gap-1 rounded-lg bg-[#0D1016] p-0.5 border border-white/[0.06]"
+                >
+                  {COMIC_MODE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onSelectComicMode(opt.id)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        state.comicMode === opt.id
+                          ? 'bg-[#E59838] text-[#0B0D10]'
+                          : 'text-[#9AA4B4] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="flex items-center gap-2">
-                <span className="text-xs text-[#8F98A8] whitespace-nowrap">Атмосфера</span>
+                <span className="text-xs text-[#8F98A8] whitespace-nowrap">Разметка</span>
                 <div
                   role="group"
-                  aria-label="3D-частицы атмосферы"
-                  className="flex items-center gap-1 rounded-lg bg-[#0D1016] p-1 border border-white/[0.06]"
+                  aria-label="Способ разбиения кадров комикса"
+                  className="flex items-center gap-0.5 rounded-lg bg-[#0D1016] p-0.5 border border-white/[0.06]"
                 >
-                  {ATMOSPHERE_OPTIONS.map((a) => (
+                  {COMIC_LAYOUT_OPTIONS.map((opt) => (
                     <button
-                      key={a.id}
+                      key={opt.id}
                       type="button"
-                      onClick={() => onUpdateState({ atmosphere: a.id })}
+                      onClick={() => onSelectComicLayout(opt.id)}
                       className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                        state.atmosphere === a.id
+                        state.comicLayout === opt.id
                           ? 'bg-[#252C3B] text-white'
                           : 'text-[#8F98A8] hover:text-white'
                       }`}
                     >
-                      {a.label}
+                      {opt.label}
                     </button>
                   ))}
                 </div>
               </div>
             </div>
 
-            {/* Row 3: Optical & Parallax Sliders */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-0.5">
-              <SliderControl
-                id="slider-parallax"
-                label="Сила параллакса"
-                value={state.parallaxStrength}
-                min={0.1}
-                max={1.2}
-                step={0.05}
-                displayValue={`${Math.round(state.parallaxStrength * 100)}%`}
-                onChange={(v) => onUpdateState({ parallaxStrength: v })}
-              />
-              <SliderControl
-                id="slider-convergence"
-                label="Фокус (Конвергенция)"
-                value={state.convergence}
-                min={0.1}
-                max={0.9}
-                step={0.02}
-                displayValue={`${Math.round(state.convergence * 100)}%`}
-                onChange={(v) => onUpdateState({ convergence: v })}
-              />
-              <SliderControl
-                id="slider-dof"
-                label="Глубина резкости (DoF)"
-                value={state.dofAmount}
-                min={0}
-                max={1}
-                step={0.05}
-                displayValue={`${Math.round(state.dofAmount * 100)}%`}
-                onChange={(v) => onUpdateState({ dofAmount: v })}
-              />
-              <SliderControl
-                id="slider-speed"
-                label="Скорость камеры"
-                value={state.speed}
-                min={0.2}
-                max={2.0}
-                step={0.1}
-                displayValue={`${state.speed.toFixed(1)}×`}
-                onChange={(v) => onUpdateState({ speed: v })}
-              />
+            {/* Row 2: Active Panel Selector + Fine-Tune Sliders + Per-Panel AI Depth CTA */}
+            <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="text-xs text-[#8F98A8] whitespace-nowrap">Фокус</span>
+                <div
+                  role="group"
+                  aria-label="Выбор кадра комикса"
+                  className="flex items-center gap-0.5 rounded-lg bg-[#0D1016] p-0.5 border border-white/[0.06]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onUpdateState({ comicActivePanel: -1 })}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      state.comicActivePanel === -1
+                        ? 'bg-[#252C3B] text-white'
+                        : 'text-[#8F98A8] hover:text-white'
+                    }`}
+                  >
+                    Все кадры
+                  </button>
+                  {state.comicPanels.map((p, idx) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onUpdateState({ comicActivePanel: idx })}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        state.comicActivePanel === idx
+                          ? 'bg-[#252C3B] text-[#F4B867]'
+                          : 'text-[#8F98A8] hover:text-white'
+                      }`}
+                    >
+                      Кадр {idx + 1}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid flex-1 grid-cols-2 sm:grid-cols-3 gap-3.5">
+                <SliderControl
+                  id="slider-comic-parallax"
+                  label="Параллакс кадров"
+                  value={state.parallaxStrength}
+                  min={0.14}
+                  max={0.65}
+                  step={0.02}
+                  displayValue={`${Math.round(state.parallaxStrength * 100)}%`}
+                  onChange={(v) => onUpdateState({ parallaxStrength: v, moodPresetId: null })}
+                />
+                {state.comicLayout === 'split-2-v' || state.comicLayout === 'split-2-h' ? (
+                  <SliderControl
+                    id="slider-comic-split"
+                    label="Линия раздела"
+                    value={state.comicSplitRatio}
+                    min={0.25}
+                    max={0.75}
+                    step={0.01}
+                    displayValue={`${Math.round(state.comicSplitRatio * 100)}%`}
+                    onChange={onChangeComicSplitRatio}
+                  />
+                ) : (
+                  <div
+                    className={
+                      state.comicMode === 'cinema-tour'
+                        ? 'transition-opacity'
+                        : 'opacity-50 transition-opacity'
+                    }
+                    title="Длительность показа каждого кадра в режиме «Кино-комикс»"
+                  >
+                    <SliderControl
+                      id="slider-comic-hold"
+                      label="Время на кадр"
+                      value={state.comicHoldSec}
+                      min={2.0}
+                      max={6.0}
+                      step={0.2}
+                      displayValue={`${state.comicHoldSec.toFixed(1)} с`}
+                      onChange={(v) => onUpdateState({ comicHoldSec: v })}
+                    />
+                  </div>
+                )}
+                <SliderControl
+                  id="slider-comic-speed"
+                  label="Скорость"
+                  value={state.speed}
+                  min={0.4}
+                  max={1.8}
+                  step={0.1}
+                  displayValue={`${state.speed.toFixed(1)}×`}
+                  onChange={(v) => onUpdateState({ speed: v })}
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={aiDepthBusy}
+                onClick={onRunComicPerPanelDepth}
+                className="flex items-center gap-1.5 rounded-md bg-[#E59838] px-3 py-1.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#EEAA52] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                <span>{aiDepthBusy ? 'Расчёт кадров...' : 'AI Глубина по кадрам'}</span>
+              </button>
             </div>
 
-            {/* Quiet unboxed metadata line */}
+            {/* Quiet status / guidance line */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8F98A8] pt-1 border-t border-white/[0.06]">
-              <p className="truncate max-w-[740px]" title={cinematographyNote}>
-                <span className="text-[#DCE2EC] font-medium">{activeSceneTitle}</span>
-                <span aria-hidden="true" className="mx-2">·</span>
-                <span>{cinematographyNote}</span>
-              </p>
+              <span className="truncate max-w-[780px]">
+                {comicNote ||
+                  aiDepthNote ||
+                  (state.comicMode === 'cinema-tour'
+                    ? 'Кино-комикс: камера плавно переходит от кадра к кадру с независимой 2.5D-глубиной.'
+                    : state.comicMode === 'living-page'
+                      ? 'Живая страница: все кадры оживают одновременно, а рамка комикса остаётся ровной без искажений.'
+                      : 'Нажмите «Авто-поиск» или выберите «2 кадра ↕», чтобы разделить картинку на независимые сцены.')}
+              </span>
               <span className="font-mono tabular-nums whitespace-nowrap">
-                {state.pipelineMode === 'pom'
-                  ? hasCleanPlate
-                    ? 'Режим: Гибрид POM + Clean Plate'
-                    : 'Режим: Гибрид POM + Inpaint'
-                  : state.pipelineMode === 'ldi'
-                    ? 'Режим: LDI 3 слоя'
-                    : 'Режим: 3D Разбор'}
+                Кадров: {state.comicPanels.length >= 2 ? state.comicPanels.length : 1} · {DEPTH_SOURCE_LABELS[depthSource]}
               </span>
             </div>
           </div>
@@ -369,9 +843,9 @@ export function BottomDock({
 
         {/* LAYERS & INPAINTING TAB */}
         {dockTab === 'layers' && (
-          <div className="flex flex-col gap-3.5">
+          <div className="flex flex-col gap-3">
             {/* Pipeline Mode & Inpainting Selector */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2.5">
               <div className="flex items-center gap-2">
                 <span className="text-xs text-[#8F98A8] whitespace-nowrap">Рендер-конвейер</span>
                 <div
@@ -474,7 +948,7 @@ export function BottomDock({
                       <img
                         src={ldiAssets.foregroundPreviewUrl}
                         alt="Вырезанный передний слой"
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-contain"
                       />
                     ) : (
                       <div className="h-full w-full bg-[#161A22]" />
@@ -489,7 +963,7 @@ export function BottomDock({
                       <img
                         src={ldiAssets.holeMaskPreviewUrl}
                         alt="Зона дисокклюзии фона"
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-contain"
                       />
                     ) : (
                       <div className="h-full w-full bg-[#161A22]" />
@@ -504,7 +978,7 @@ export function BottomDock({
                       <img
                         src={ldiAssets.inpaintedPreviewUrl}
                         alt="Восстановленный фон Inpaint"
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-contain"
                       />
                     ) : (
                       <div className="h-full w-full bg-[#161A22]" />
@@ -574,8 +1048,8 @@ export function BottomDock({
 
         {/* DEPTH MAP SCULPTING TAB */}
         {dockTab === 'depth' && (
-          <div className="flex flex-col gap-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-3">
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2.5">
               <div className="flex items-center gap-2">
                 <span className="text-xs text-[#8F98A8] whitespace-nowrap">Визуализация</span>
                 <div
@@ -625,39 +1099,54 @@ export function BottomDock({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 items-end">
-              <SliderControl
-                id="slider-brush-radius"
-                label="Размер кисти"
-                value={state.brushRadius}
-                min={0.03}
-                max={0.22}
-                step={0.01}
-                displayValue={`${Math.round(state.brushRadius * 100)} px`}
-                onChange={(v) => onUpdateState({ brushRadius: v })}
-              />
-              <SliderControl
-                id="slider-brush-strength"
-                label="Нажим кисти"
-                value={state.brushStrength}
-                min={0.15}
-                max={1.0}
-                step={0.05}
-                displayValue={`${Math.round(state.brushStrength * 100)}%`}
-                onChange={(v) => onUpdateState({ brushStrength: v })}
-              />
-              <SliderControl
-                id="slider-depth-contrast"
-                label="Контраст глубины"
-                value={state.depthContrast}
-                min={0.6}
-                max={1.6}
-                step={0.05}
-                displayValue={`${state.depthContrast.toFixed(2)}×`}
-                onChange={(v) => onUpdateState({ depthContrast: v })}
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 items-end">
+              <div className="sm:col-span-3">
+                <SliderControl
+                  id="slider-brush-radius"
+                  label="Размер кисти"
+                  value={state.brushRadius}
+                  min={0.03}
+                  max={0.22}
+                  step={0.01}
+                  displayValue={`${Math.round(state.brushRadius * 100)} px`}
+                  onChange={(v) => onUpdateState({ brushRadius: v })}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <SliderControl
+                  id="slider-brush-strength"
+                  label="Нажим"
+                  value={state.brushStrength}
+                  min={0.15}
+                  max={1.0}
+                  step={0.05}
+                  displayValue={`${Math.round(state.brushStrength * 100)}%`}
+                  onChange={(v) => onUpdateState({ brushStrength: v })}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <SliderControl
+                  id="slider-depth-contrast"
+                  label="Контраст"
+                  value={state.depthContrast}
+                  min={0.6}
+                  max={1.6}
+                  step={0.05}
+                  displayValue={`${state.depthContrast.toFixed(2)}×`}
+                  onChange={(v) => onUpdateState({ depthContrast: v })}
+                />
+              </div>
 
-              <div className="flex items-center justify-end gap-2">
+              <div className="sm:col-span-5 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={aiDepthBusy}
+                  onClick={onRunAiDepth}
+                  className="flex items-center gap-1.5 rounded-md bg-[#E59838] px-3 py-2 text-xs font-semibold text-[#0B0D10] hover:bg-[#EEAA52] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Cpu className="h-3.5 w-3.5" />
+                  <span>{aiDepthBusy ? 'Расчёт AI...' : 'Авто-глубина AI'}</span>
+                </button>
                 <input
                   ref={depthInputRef}
                   type="file"
@@ -691,9 +1180,14 @@ export function BottomDock({
               </div>
             </div>
 
-            <p className="text-xs text-[#8F98A8] pt-1 border-t border-white/[0.06]">
-              Рисуйте прямо на кадре (белый — ближе, чёрный — дальше) или импортируйте готовую Ч/Б карту PNG (Depth Anything / Blender) — RGB Guided Filter автоматически привяжет её к контурам.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8F98A8] pt-1 border-t border-white/[0.06]">
+              <span>
+                Рисуйте по кадру (белый — ближе, чёрный — дальше) или нажмите «Авто-глубина AI» (локальная модель Depth Anything V2).
+              </span>
+              <span className="font-mono tabular-nums whitespace-nowrap">
+                {DEPTH_SOURCE_LABELS[depthSource]}
+              </span>
+            </div>
           </div>
         )}
       </section>

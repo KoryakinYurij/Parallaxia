@@ -1,104 +1,88 @@
-# Parallaxia — Agent 2.5D Scene Production Playbook
+# Parallaxia — Agent-First 2.5D VFX Compositing Playbook
 
-Этот файл создан для быстрой, стабильной и безошибочной работы с **любыми новыми изображениями** в будущих сессиях (без зависимости от внешних runtime API-вызовов).
+> **Назначение документа:** главный рабочий «скилл» и регламент для AI-агента при превращении новой фотографии пользователя в живую 2.5D VFX-сцену (100% локально, без платных API).
+> **Главное правило (`ADR-0006`):** никогда не накладывай плоские глобальные эффекты «поверх всей картинки». Каждый эффект (туман, пыль, дождь, искры, лучи, свет, движение) должен быть **осознанно встроен в 3D-пространство кадра** с учётом карты глубины, масок, источников света и перекрытия передним планом.
 
 ---
 
-## Как добавить новую 2.5D-сцену за 4 шага (без правки TypeScript-кода!)
+## Статус инструментов (Code Beats Docs)
 
-Студия автоматически подхватывает все JSON-манифесты из папки `src/scenes/*.json` через `import.meta.glob`.
+- **Уже работает прямо сейчас в коде:**
+  - Декларативные JSON-манифесты `src/scenes/*.json` (автозагрузка через `import.meta.glob`, валидация в `depthPipeline.test.ts`).
+  - Локальный набор анализа и вырезки (`ISSUE-004`): `scripts/analyze-photo.ts` (`Depth Anything V2 Small q8` + палитра/black-level + координатная сетка глубины), `scripts/extract-mask.ts` (`SlimSAM-77 q8` по точкам/рамке + `BRIA RMBG-1.4 q8` для волос/силуэтов + склейка краёв глубины), а также HTTP API `/api/vision-status`, `/api/analyze-photo`, `/api/extract-mask`.
+  - Детерминированная инспекция кадров в браузере: `?t=<секунды>` (синхронизировано с MP4-экспортом через `computeSyncedSimTime`), `?fx=0` (сырой кадр «До» без VFX) и `?overlay=masks` (Z-срезы `FG/MID/BG`, зоны глубины и все `effects[]` эмиттеры/полигоны с координатами `0..1`).
+  - Модульный Z-окклюдированный WebGL2 VFX-стек `effects[]` (`ISSUE-005` / `ISSUE-007`, `src/engine/effects/`): `volumetric-fog` (+ Light Wrap, `blackLevel`, `grain`), бесшовные `god-rays` (единичный вектор `dirFromOrigin` без шва `atan`), `point-light` (Sobel Depth-to-Normal + мерцание), `flow-motion` (Dual-Phase Flowmap строго внутри маски/`maskUrl`), `depth-particles` (Soft Depth Fade + усиление яркости рядом со светом), `puppet-sway` (маятниковое/изгибное/дыхательное покачивание объекта вокруг точки крепления `pivot` строго по маске SlimSAM с фоновым инфиллом) и `custom-canvas` (процедурные Canvas2D-акторы из `src/scenes/scripts/` с попиксельной Z-окклюзией и точным параллаксом).
+  - Режиссёрский монитор и **Инспектор слоёв FX** (`ISSUE-006`): диагностические вкладки `Финал · Маски и FX · Глубина · 3D Слои · Комикс`, Play/Pause + таймлайн-скруббер `0.0s–8.0s`, послойные тумблеры видимости и подстройки интенсивности без пересборки mask-атласов, кнопка `До / После` и детерминированный экспорт `.mp4` / PNG.
+  - 3-канальный RGB Guided Filter, гибридный POM + LDI + HD Clean Plate (`cleanPlateUrl`) WebGL2-рендерер, `9:16` кроп и мульти-панельные комиксы.
 
-### Шаг 1. Подготовь и визуально изучи изображение
+---
+
+## Стандартный цикл работы агента с новым фото
+
+### Шаг 1. Визуальный анализ и замер сцены
 1. Помести исходное изображение в `src/assets/images/<slug>.jpg` (или `.png` / `.webp`).
-2. Просмотри изображение (`view_file`) и разбей его мысленно на 3–9 зон в нормализованных координатах `x ∈ [0..1]` (слева направо), `y ∈ [0..1]` (сверху вниз):
-   - **Дальний фон (`depth: 0.06–0.22`)**: небо, вид за окном, горизонт, дальние здания.
-   - **Непрерывные наклонные плоскости (пол, стол, дорога, стена)**: обязательно задавай `depth` (верхний край) + `depthBottom` (нижний край, ближе к камере) — это полностью исключает «ступеньки» и разрыв полов!
-   - **Средний план (`depth: 0.35–0.65`)**: мебель, мосты, деревья, архитектура.
-   - **Передний план (`depth: 0.78–0.96`)**: главный герой, ваза, ветки, фонарь, ближний стол.
+2. Запусти локальный анализ фото (`Depth Anything V2 Small q8` + палитра/black-level + сетка координат/глубины):
+   ```bash
+   npm run analyze-photo -- --input src/assets/images/<slug>.jpg --slug <slug>
+   ```
+   Скрипт создаст `src/assets/images/<slug>_depth.png`, диагностическую сетку `.playwright-cli/diag/<slug>_probe_grid.png` и JSON-отчёт `.playwright-cli/diag/<slug>_analysis.json`.
+3. Открой `<slug>_probe_grid.png` через `view_file` и составь **план композитинга** по точным цифрам `(x, y, z)`, уровню чёрного (`Black Floor`) и найденным источникам света (`L1..L4`):
+   - **Планы глубины (`z ∈ [0..1]`, где `1` = ближе к камере):** где дальний фон, средний план, главный герой, и где проходят наклонные поверхности (пол, стол, дорога).
+   - **Источники света и цветовая палитра:** откуда падает свет (окно, фонарь, закат, неон), какой уровень чёрного у теней, какие цвета доминируют в атмосфере.
+   - **Осознанный список VFX-слоёв:** что и *за кем* должно находиться (например: *туман в долине `z: 0.12..0.48` за героем на `z: 0.85`*, *искры строго из фонаря `(0.16, 0.29, z: 0.38)`*, *дождь только за стеклом окна*, *движение воды/веток только внутри маски*).
 
-### Шаг 2. *(Опционально — максимальное кино-качество без артефактов)* Сделай Clean Plate и/или внешнюю карту глубины
-Для сложных сцен с крупным вынесенным объектом перед структурированным фоном (книги, окна, кирпич, люди):
-- **HD Clean Plate (`cleanPlateUrl`)**: сгенерируй копию того же кадра с удалённым объектом переднего плана (image-to-image через `generate_image` с `ImagePaths: ["/src/assets/images/<slug>.jpg"]` и промптом сохранить камеру/освещение/фон 1:1, но полностью удалить объект переднего плана и восстановить фон за ним). Укажи `"cleanPlateUrl": "/src/assets/images/<slug>_clean_plate.jpg"` в манифесте! Студия автоматически подставит чёткие HD-пиксели чистого фона в зоны дисокклюзии вместо диффузии.
-- **Внешняя карта глубины (`depthMapUrl`)**: если есть готовая Ч/Б карта глубины (белый = ближе, чёрный = дальше), укажи `"depthMapUrl": "/src/assets/images/<slug>_depth.png"` — 3-канальный RGB Guided Filter автоматически привяжет её края к контурам фото.
+### Шаг 2. Вырезка масок и подготовка Clean Plate (когда нужно)
+- **Точечная маска объекта (`SlimSAM-77 q8`):** укажи нормализованные `[0..1]` координаты из `probe_grid.png` (`--point` включить, `--neg` исключить; не комбинируй `--box` вместе с `--point` — ONNX-граф SlimSAM принимает ≤ 4 входов и игнорирует `input_boxes`). Проверенный пример для листвы оливы (`botanical-atelier`, `IoU=0.9405`):
+  ```bash
+  npm run extract-mask -- --mode sam --input src/assets/images/scene_botanical_atelier_1795441167857.jpg --slug botanical_atelier --name olive --point 0.34,0.28 --point 0.28,0.34 --point 0.38,0.38 --neg 0.34,0.62 --neg 0.14,0.22 --neg 0.56,0.25
+  ```
+- **Тонкий силуэт героя + склейка краёв глубины (`BRIA RMBG-1.4 q8`, fallback `MODNet`):** убирает мягкие ореолы глубины вокруг волос/плеч, создавая `<slug>_mask_subject.png` и `<slug>_depth_fused.png`. Проверенный пример (`twilight-balcony-9x16`):
+  ```bash
+  npm run extract-mask -- --mode subject --input src/assets/images/scene_vertical_story_9x16_1795584426409.jpg --slug twilight_balcony --fuse-depth src/assets/images/scene_vertical_story_9x16_depth.png
+  ```
+  Всегда проверяй `<slug>_mask_<name>_preview.png` через `view_file` перед записью в манифест.
+- **HD Clean Plate (`cleanPlateUrl`):** для сцен, где крупный объект переднего плана отрывается от сложного фона (книги, окна, архитектура), создай копию кадра без переднего объекта (`generate_image` с `ImagePaths`) и пропиши `"cleanPlateUrl": "/src/assets/images/<slug>_clean_plate.jpg"`.
 
-### Шаг 3. Создай один JSON-файл `src/scenes/<NN>-<slug>.json`
-Пример структуры с полным набором универсальных инструментов:
+### Шаг 3. Сборка JSON-манифеста `src/scenes/<NN>-<slug>.json`
+- Заполни базовые поля (`id`, `order`, `title`, `category`, `imageUrl`, `depthMapUrl`, опционально `cleanPlateUrl`, `aspectRatio`, `defaultConvergence`, `defaultForegroundCut`, `defaultMidgroundCut`, `blueprint`).
+- Опиши массив **`effects[]`** (до 8 шейдерных слоёв + до 4 слоёв частиц; валидация в `src/engine/effects/schema.ts`, см. эталон `src/scenes/00-vertical-twilight-balcony.json`):
+  - **Общие поля слоя:** `id`, `label`, `type`, `depthRange: [min, max]`, `depthFeather`, опционально `polygon` / `rect` / `emitter` / `maskUrl`, `color`, `opacity`, `blendMode` (`normal | screen | add | soft-light`), `speed`.
+  - **`volumetric-fog`:** `density`, `scale`, `wind: [vx, vy]`, `lightWrap` (мягкое обтекание силуэта переднего плана без «картонной вырезки»), `blackLevel` (hex из `analyze-photo` Black Floor), `grain`, `turbulence`.
+  - **`god-rays`:** реальный `origin: [x, y]` источника света на фото, `decay`, `spread`, `rayCount`, `weight`, `shimmer`.
+  - **`point-light`:** `origin: [x, y]`, `lightZ`, `radius`, `intensity`, `flicker`, `flickerSpeed`, `normalStrength` (Sobel Depth-to-Normal релайтинг ближайших поверхностей), `coreGlow`.
+  - **`flow-motion`:** `direction: [dx, dy]`, `strength`, `cycleSec` (бесшовный Dual-Phase цикл), `noiseScale`, `turbulence` — строго внутри маски воды/облаков/листвы (через `polygon` или SlimSAM `maskUrl`, например `"/src/assets/images/botanical_atelier_mask_olive.png"` в `04-botanical-atelier.json`), никогда не искажай архитектуру.
+  - **`depth-particles`:** `preset` (`dust | rain | snow | embers | petals`), `count`, `size`, `velocity: [vx, vy]`, `turbulence`, `softDepthFade`, `lightBoost`, `secondaryColor` — ограничивай `polygon`/`emitter`/`rect` (на комиксах строго внутри рамки панели или окна).
+  - **`puppet-sway` (покачивание подвесных/гибких объектов вокруг `pivot`):** `mode` (`pendulum | bend | breathe`), `pivot: [x, y]` (точка крепления, смещение в ней строго `0`), `amplitudeDeg` (`0..18`, обычно `1.5–2.5°` для фонарей), `swayPx`, `frequency`, `phase` + обязательная точная маска (`maskUrl` из `SlimSAM`, например `twilight_balcony_mask_lantern.png`) и `depthRange`, чтобы фон и опоры не искажались.
+  - **`custom-canvas` (сюжетные процедурные акторы: прохожие, птицы, пар, рябь):**
+    1. Создай чистый детерминированный скрипт `src/scenes/scripts/<slug>-<actor>.ts`, экспортирующий `CustomCanvasDrawFn = (ctx, width, height, simTimeSec, params) => void` (без `Math.random()` / `Date.now()` — всё только от `simTimeSec`, чтобы работали `?t=<sec>` и MP4-экспорт).
+    2. Зарегистрируй `scriptId` в `src/scenes/scripts/registry.ts` (статический объект, чтобы Node-тесты `depthPipeline.test.ts` не падали без Vite).
+    3. Подключи слой в `effects[]`: `{ id, label, type: "custom-canvas", scriptId, depthRange, depthFeather, polygon|rect|maskUrl, opacity, blendMode, resolution: 640, params }` (см. `street-walkers` в `src/scenes/00-vertical-twilight-balcony.json`).
 
-```json
-{
-  "id": "my-scene",
-  "order": 5,
-  "title": "Название сцены",
-  "category": "Жанр · 3 плана",
-  "imageUrl": "/src/assets/images/my_scene.jpg",
-  "cleanPlateUrl": "/src/assets/images/my_scene_clean_plate.jpg",
-  "aspectRatio": 1.7777777778,
-  "defaultMotion": "orbit",
-  "defaultAtmosphere": "dust",
-  "defaultConvergence": 0.55,
-  "defaultForegroundCut": 0.72,
-  "defaultMidgroundCut": 0.35,
-  "cinematographyNote": "Короткое описание глубины и движения камеры.",
-  "blueprint": {
-    "horizonY": 0.44,
-    "groundSlope": 0.4,
-    "edgeWeight": 0.06,
-    "horizontalTilt": 0.0,
-    "guidedRadius": 6,
-    "guidedEps": 0.004,
-    "regions": [
-      {
-        "label": "Фоновое окно / небо",
-        "layer": "background",
-        "shape": "polygon",
-        "cx": 0.5,
-        "cy": 0.2,
-        "rx": 0.5,
-        "ry": 0.2,
-        "points": [[0.0, 0.0], [1.0, 0.0], [1.0, 0.4], [0.0, 0.4]],
-        "depth": 0.08,
-        "depthBottom": 0.16,
-        "softness": 0.05
-      }
-    ]
-  }
-}
-```
-
-### Шпаргалка по анти-артефактным фильтрам внутри `regions[]`
-Порядок зон в `regions[]` важен: **от дальнего фона → к среднему → к переднему плану** (последующие зоны аккуратно перекрывают предыдущие).
+### Шпаргалка по фильтрам внутри `blueprint.regions[]` (актуально для ручной доводки глубины)
+Порядок зон: **от дальнего фона → к среднему → к переднему плану**.
 
 | Поле | Когда применять | Пример |
 |---|---|---|
-| `shape: "polygon"` + `points` | Любые сложные архитектурные силуэты, столы, полы, стены | `[[0.1,0.7], [0.6,0.7], [0.5,1.0], [0.0,1.0]]` |
-| `depthBottom` | Наклонные поверхности (пол, стол, дорога, уходящая стена) | `depth: 0.35, depthBottom: 0.85` |
-| `horizontalTilt` (в `blueprint`) | Комнаты и фасады, снятые под углом (левая часть ближе правой) | `0.18` (или `-0.18` если правая ближе) |
-| `lumaMax` | Тёмный силуэт (мольберт, ветки, фонарь) на фоне светлого окна/неба | `lumaMax: 0.42` |
-| `lumaMin` | Яркий проём окна / светлое небо за тёмными переплётами | `lumaMin: 0.45` |
-| `greenMin` | Зелёная листва перед тёмной стеной/шторой той же яркости | `greenMin: 0.012` |
-| `colorTarget` + `colorTolerance` | Выделить объект **любого цвета** (красный клён, жёлтая куртка, синий неон) | `colorTarget: [210, 60, 45], colorTolerance: 0.28` |
-| `invertColorTarget: true` | **Универсальный «хромакей фона»**: всё внутри полигона, КРОМЕ цвета фона/стены/неба | `colorTarget: [220, 225, 232], colorTolerance: 0.22, invertColorTarget: true` |
-| `satMin` | Насыщенный цветной объект на сером/нейтральном фоне | `satMin: 0.35` |
-| `autoSkyMatte: true` | Объекты под открытым небом/туманом (автоматически сравнивает центр объекта с его контуром) | `autoSkyMatte: true` |
+| `shape: "polygon"` + `points` | Сложные силуэты, столы, полы, стены | `[[0.1,0.7], [0.6,0.7], [0.5,1.0], [0.0,1.0]]` |
+| `depthBottom` | Наклонные плоскости (пол, стол, дорога) без ступенек | `depth: 0.35, depthBottom: 0.85` |
+| `horizontalTilt` (в `blueprint`) | Комнаты/фасады под углом | `0.18` / `-0.18` |
+| `lumaMax` / `lumaMin` | Тёмный силуэт на фоне светлого окна / светлое окно за рамами *(не ставь `lumaMax` на объекты с яркими бликами!)* | `lumaMax: 0.42` |
+| `greenMin` / `satMin` | Зелёная листва или яркий объект на сером фоне | `greenMin: 0.012` |
+| `colorTarget` + `invertColorTarget` | Хромакей фона (всё внутри полигона, кроме цвета стены/неба) | `colorTarget: [220,225,232], invertColorTarget: true` |
 
 ---
 
-## Шаг 4. Быстрая детерминированная проверка в браузере (URL-параметры)
+## Шаг 4. Детерминированная проверка в браузере (Playwright)
+После правки манифеста перезапусти dev-сервер и проверь:
+1. **Теплокарта глубины:** `http://localhost:3000/?scene=<slug>&tab=depth&overlay=heatmap`
+2. **Инспекция масок и Z-срезов:** `http://localhost:3000/?scene=<slug>&overlay=masks&t=1.0`
+3. **Финальный рендер и «До / После» на точных таймкодах (POM):** `http://localhost:3000/?scene=<slug>&tab=scene&overlay=final&pipeline=pom&t=1.2` и `&t=1.2&fx=0` (сырой кадр без эффектов), а также `&t=2.4`
+4. **Разрывы и Clean Plate / LDI:** `http://localhost:3000/?scene=<slug>&tab=layers&pipeline=pom` и `&pipeline=exploded`
+5. **Юнит-тесты манифестов:** `npx --yes tsx --test src/engine/depthPipeline.test.ts`
 
-Перезапусти dev-сервер после добавления JSON и открой готовые диагностические URL в Playwright:
-
-1. **Проверка теплокарты глубины** (убедись, что нет ореолов, провалов внутри объектов и «дыр» на окнах):
-   `http://localhost:3000/?scene=<slug>&tab=depth&overlay=heatmap`
-2. **Проверка живого 2.5D Гибрида (POM + Inpaint / Clean Plate)**:
-   `http://localhost:3000/?scene=<slug>&tab=scene&overlay=final&pipeline=pom`
-3. **Проверка маски разрывов и заполненного фона**:
-   `http://localhost:3000/?scene=<slug>&tab=layers&pipeline=pom`
-4. **Проверка 3D-разбора слоёв**:
-   `http://localhost:3000/?scene=<slug>&tab=layers&pipeline=exploded`
-
-### Проверочный чек-лист без артефактов
-- [ ] **Единый объём героев**: светлая и теневая стороны одного объекта (ваза, человек, скульптура) имеют одинаковую глубину — не используй `lumaMax` на объектах, у которых есть яркий блик!
-- [ ] **Плавные полы и столы**: есть `depthBottom`, нет резкого шва между верхом и низом плоскости.
-- [ ] **Нет ложного захвата фона**: за тонкими ветками, спицами, рамами мольберта виден фон (`lumaMax`, `greenMin` или `invertColorTarget`).
-- [ ] **Порог `defaultForegroundCut`**: выставлен выше среднего плана (`~0.70–0.76`), чтобы в дисокклюзию попадали только действительно отрывающиеся объекты переднего плана.
-- [ ] **Юнит-тесты проходят**: `npx --yes tsx --test src/engine/depthPipeline.test.ts` автоматически валидирует все файлы `src/scenes/*.json`!
+### Чек-лист качества композитинга (перед показом пользователю)
+- [ ] **Нет «эффектов поверх лица»:** фоновый туман/дождь/дымка чётко и мягко скрываются за передним планом.
+- [ ] **Естественные края:** нет ореолов на силуэтах, присутствует мягкий Light Wrap при ярком фоне.
+- [ ] **Привязка к физике фото:** лучи идут из реального источника, искры/пар — из реального объекта, ветер/вода — только внутри своих масок.
+- [ ] **Нет артефактов глубины и комикс-полей:** полы плавные (`depthBottom`), на комиксах нет вытекания эффектов на рамки.
+- [ ] **0 ошибок в консоли и 100% зелёные тесты** (`depthPipeline.test.ts` + `npm run lint` + `npm run build`).

@@ -118,5 +118,71 @@
         "autoSkyMatte": true
       }
     ]
-  }
+  },
+  "effects": [
+    {
+      "id": "alpine-valley-mist",
+      "label": "Туман в ледниковой долине",
+      "type": "volumetric-fog",
+      "depthRange": [0.04, 0.54],
+      "depthFeather": 0.08,
+      "rect": { "x": 0.0, "y": 0.34, "w": 1.0, "h": 0.52, "feather": 0.09 },
+      "color": "#c9dcf0",
+      "opacity": 0.52,
+      "blendMode": "screen",
+      "density": 0.82,
+      "scale": 3.0,
+      "wind": [0.02, -0.003],
+      "lightWrap": 0.48,
+      "blackLevel": "#0c1420",
+      "grain": 0.02,
+      "turbulence": 0.4
+    },
+    {
+      "id": "alpine-sun-rays",
+      "label": "Горные солнечные лучи",
+      "type": "god-rays",
+      "origin": [0.42, 0.10],
+      "depthRange": [0.0, 0.56],
+      "depthFeather": 0.07,
+      "color": "#ffe9c7",
+      "opacity": 0.38,
+      "blendMode": "screen",
+      "decay": 0.94,
+      "spread": 0.72,
+      "rayCount": 6,
+      "weight": 0.85,
+      "shimmer": 0.25
+    },
+    {
+      "id": "alpine-cloud-drift",
+      "label": "Движение облаков над пиками",
+      "type": "flow-motion",
+      "depthRange": [0.0, 0.24],
+      "depthFeather": 0.05,
+      "rect": { "x": 0.0, "y": 0.0, "w": 1.0, "h": 0.38, "feather": 0.08 },
+      "direction": [0.9, -0.1],
+      "strength": 0.011,
+      "cycleSec": 7.0,
+      "noiseScale": 3.0,
+      "turbulence": 0.32,
+      "opacity": 0.85
+    },
+    {
+      "id": "alpine-snow-motes",
+      "label": "Снежная дымка в долине",
+      "type": "depth-particles",
+      "preset": "snow",
+      "depthRange": [0.16, 0.74],
+      "depthFeather": 0.07,
+      "color": "#eef6ff",
+      "opacity": 0.56,
+      "count": 32,
+      "size": 0.85,
+      "velocity": [0.032, 0.038],
+      "turbulence": 0.45,
+      "softDepthFade": 0.09,
+      "lightBoost": 1.25
+    }
+  ]
 }

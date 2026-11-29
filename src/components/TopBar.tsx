@@ -8,10 +8,11 @@ interface TopBarProps {
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: WorkspaceTab; label: string }> = [
-  { id: 'scene', label: 'Сцена' },
-  { id: 'layers', label: 'Слои и Inpaint' },
-  { id: 'depth', label: 'Карта глубины' },
-  { id: 'techniques', label: 'Методики' },
+  { id: 'scene', label: 'Финал' },
+  { id: 'masks', label: 'Маски и FX' },
+  { id: 'depth', label: 'Глубина' },
+  { id: 'layers', label: '3D Слои' },
+  { id: 'comic', label: 'Комикс' },
 ];
 
 export function TopBar({ activeTab, onSelectTab, onOpenExport }: TopBarProps) {

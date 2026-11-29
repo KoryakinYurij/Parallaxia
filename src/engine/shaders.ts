@@ -1,3 +1,18 @@
+import {
+  DEPTH_PARTICLE_FRAGMENT_SHADER,
+  DEPTH_PARTICLE_VERTEX_SHADER,
+  GLSL_FX_COMMON,
+  GLSL_FX_CUSTOM_CANVAS,
+  GLSL_FX_FLOW_MOTION,
+  GLSL_FX_GOD_RAYS,
+  GLSL_FX_POINT_LIGHT,
+  GLSL_FX_PUPPET_SWAY,
+  GLSL_FX_UNIFORMS,
+  GLSL_FX_VOLUMETRIC_FOG,
+} from './effects/glslModules';
+
+export { DEPTH_PARTICLE_VERTEX_SHADER, DEPTH_PARTICLE_FRAGMENT_SHADER };
+
 export const POM_VERTEX_SHADER = /* glsl */ `
   varying vec2 vUv;
   void main() {
@@ -20,10 +35,19 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
   uniform float uVignette;
   uniform float uUseInpaintBlend;
   uniform float uForegroundCut;
-  uniform float uOverlayMode; // 0=final, 1=grayscale, 2=heatmap, 3=split
+  uniform float uMidgroundCut;
+  uniform float uOverlayMode; // 0=final, 1=grayscale, 2=heatmap, 3=split, 4=masks
   uniform float uSplitX;
   uniform float uSteps;
   uniform vec2 uTexelSize;
+  uniform vec2 uCropScale;
+  uniform vec2 uCropOffset;
+  uniform float uPanelCount;
+  uniform vec4 uPanelRects[4];   // (uMin, vMin, uMax, vMax) in WebGL UV space
+  uniform vec2 uPanelOffsets[4]; // Per-panel independent parallax offset
+  uniform float uTime;
+
+  ${GLSL_FX_UNIFORMS}
 
   varying vec2 vUv;
 
@@ -39,12 +63,18 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     return mix(vec3(0.96, 0.81, 0.21), vec3(1.0, 1.0, 0.96), (v - 0.85) / 0.15);
   }
 
-  vec2 clampSafeUv(vec2 uv) {
-    return clamp(uv, vec2(0.002), vec2(0.998));
+  vec2 clampToRect(vec2 uv, vec4 bounds) {
+    return clamp(uv, bounds.xy, bounds.zw);
   }
 
+  ${GLSL_FX_COMMON}
+  ${GLSL_FX_FLOW_MOTION}
+  ${GLSL_FX_VOLUMETRIC_FOG}
+  ${GLSL_FX_GOD_RAYS}
+  ${GLSL_FX_POINT_LIGHT}
+
   // Hybrid Parallax Occlusion Mapping (Raymarching + Binary Refinement + Disocclusion Stretch Detection)
-  vec4 raymarchPom(vec2 uv, vec2 shift) {
+  vec4 raymarchPom(vec2 uv, vec2 shift, vec4 bounds) {
     float steps = max(6.0, uSteps);
     vec2 baseUv = uv + shift * (1.0 - uConvergence);
     vec2 stepUv = -shift / steps;
@@ -52,7 +82,7 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     vec2 currUv = baseUv;
     float currRayDepth = 1.0;
     float stepDepth = 1.0 / steps;
-    float sampledDepth = texture2D(uDepthMap, clampSafeUv(currUv)).r;
+    float sampledDepth = texture2D(uDepthMap, clampToRect(currUv, bounds)).r;
     float prevSampled = sampledDepth;
 
     for (int i = 0; i < 18; i++) {
@@ -61,7 +91,7 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
       prevSampled = sampledDepth;
       currUv += stepUv;
       currRayDepth -= stepDepth;
-      sampledDepth = texture2D(uDepthMap, clampSafeUv(currUv)).r;
+      sampledDepth = texture2D(uDepthMap, clampToRect(currUv, bounds)).r;
     }
 
     // Binary refinement along the last segment for razor-sharp foreground silhouettes
@@ -70,7 +100,7 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     for (int b = 0; b < 5; b++) {
       vec2 midUv = 0.5 * (currUv + prevUv);
       float midRay = 0.5 * (currRayDepth + prevRay);
-      float midSample = texture2D(uDepthMap, clampSafeUv(midUv)).r;
+      float midSample = texture2D(uDepthMap, clampToRect(midUv, bounds)).r;
       if (midSample >= midRay) {
         currUv = midUv;
         currRayDepth = midRay;
@@ -80,10 +110,9 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
       }
     }
 
-    vec2 safeHit = clampSafeUv(currUv);
+    vec2 safeHit = clampToRect(currUv, bounds);
     float hitDepth = texture2D(uDepthMap, safeHit).r;
     // Detect disocclusion strictly when a ray passes a foreground-cut silhouette into far background
-    // (only foreground-cut zones were erased & inpainted in uInpaintedBgMap — never smear midground edges!)
     float depthDrop = max(0.0, prevSampled - hitDepth);
     float passedForeground = smoothstep(uForegroundCut - 0.08, uForegroundCut + 0.04, prevSampled);
     float landedBackground = 1.0 - smoothstep(uForegroundCut - 0.22, uForegroundCut - 0.06, hitDepth);
@@ -91,14 +120,14 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     return vec4(safeHit, hitDepth, disocclusion);
   }
 
-  vec3 sampleOptics(sampler2D tex, vec2 uv, float depthVal) {
+  vec3 sampleOptics(sampler2D tex, vec2 uv, float depthVal, vec4 bounds) {
     float coc = abs(depthVal - uConvergence) * uDofAmount;
     vec2 chromaVec = (uv - 0.5) * (uChromatic * 0.007 * (0.35 + coc * 1.3));
 
     if (coc < 0.025) {
-      float r = texture2D(tex, clampSafeUv(uv + chromaVec)).r;
-      float g = texture2D(tex, uv).g;
-      float b = texture2D(tex, clampSafeUv(uv - chromaVec)).b;
+      float r = texture2D(tex, clampToRect(uv + chromaVec, bounds)).r;
+      float g = texture2D(tex, clampToRect(uv, bounds)).g;
+      float b = texture2D(tex, clampToRect(uv - chromaVec, bounds)).b;
       return vec3(r, g, b);
     }
 
@@ -106,24 +135,59 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     float radius = coc * 5.0;
     vec2 px = uTexelSize * radius;
     vec3 acc = vec3(0.0);
-    acc += texture2D(tex, clampSafeUv(uv + chromaVec)).rgb * 0.20;
-    acc += texture2D(tex, clampSafeUv(uv + vec2( 0.86,  0.50) * px)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2(-0.86,  0.50) * px)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2( 0.86, -0.50) * px)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2(-0.86, -0.50) * px)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2( 0.00,  1.00) * px)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2( 0.00, -1.00) * px)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2( 1.00,  0.00) * px - chromaVec)).rgb * 0.10;
-    acc += texture2D(tex, clampSafeUv(uv + vec2(-1.00,  0.00) * px - chromaVec)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + chromaVec, bounds)).rgb * 0.20;
+    acc += texture2D(tex, clampToRect(uv + vec2( 0.86,  0.50) * px, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2(-0.86,  0.50) * px, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2( 0.86, -0.50) * px, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2(-0.86, -0.50) * px, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2( 0.00,  1.00) * px, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2( 0.00, -1.00) * px, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2( 1.00,  0.00) * px - chromaVec, bounds)).rgb * 0.10;
+    acc += texture2D(tex, clampToRect(uv + vec2(-1.00,  0.00) * px - chromaVec, bounds)).rgb * 0.10;
     return acc;
   }
 
-  void main() {
-    // Clean overscan crop guarantees edges stay completely inside the frame with zero border smudging
-    float overscan = 1.0 + abs(uDepthScale) * 0.10;
-    vec2 scaledUv = (vUv - 0.5) / overscan + 0.5;
+  ${GLSL_FX_PUPPET_SWAY}
+  ${GLSL_FX_CUSTOM_CANVAS}
 
-    float rawDepth = texture2D(uDepthMap, clampSafeUv(scaledUv)).r;
+  void main() {
+    // Centered object-fit: cover crop (for 9:16 Reels, 1:1, 16:9, or Cinema-Comic tour framing)
+    vec2 croppedUv = vUv * uCropScale + uCropOffset;
+    vec2 cropCenter = uCropOffset + uCropScale * 0.5;
+    vec4 fullBounds = vec4(0.002, 0.002, 0.998, 0.998);
+
+    // Multi-panel comic mode: keep comic gutters crisp & frozen while clamping each panel's parallax & VFX strictly inside its own frame
+    vec4 activeBounds = fullBounds;
+    vec2 activeParallax = uParallaxOffset;
+    vec2 overscanCenter = cropCenter;
+    vec2 panelScale = uCropScale;
+    bool onStaticGutter = false;
+
+    if (uPanelCount > 0.5) {
+      bool foundPanel = false;
+      for (int k = 0; k < 4; k++) {
+        if (float(k) >= uPanelCount) break;
+        vec4 r = uPanelRects[k];
+        if (croppedUv.x >= r.x && croppedUv.x <= r.z && croppedUv.y >= r.y && croppedUv.y <= r.w) {
+          vec2 pad = max(uTexelSize * 2.0, vec2(0.003));
+          activeBounds = vec4(r.xy + pad, max(r.xy + pad, r.zw - pad));
+          activeParallax = uPanelOffsets[k];
+          overscanCenter = 0.5 * (r.xy + r.zw);
+          panelScale = max(vec2(0.15), r.zw - r.xy);
+          foundPanel = true;
+          break;
+        }
+      }
+      if (!foundPanel) {
+        onStaticGutter = true;
+      }
+    }
+
+    float overscan = onStaticGutter ? 1.0 : (1.0 + abs(uDepthScale) * 0.11);
+    vec2 scaledUv = (croppedUv - overscanCenter) / overscan + overscanCenter;
+    scaledUv = clampToRect(scaledUv, activeBounds);
+
+    float rawDepth = texture2D(uDepthMap, scaledUv).r;
 
     if (uOverlayMode > 0.5 && uOverlayMode < 1.5) {
       gl_FragColor = vec4(vec3(rawDepth), 1.0);
@@ -135,15 +199,95 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
       return;
     }
 
-    // Physically restrained cinema parallax scale for authentic spatial illusion
-    vec2 shift = uParallaxOffset * (uDepthScale * 0.095);
-    vec4 hit = raymarchPom(scaledUv, shift);
-    vec3 finalCol = sampleOptics(uColorMap, hit.xy, hit.z);
+    if (uOverlayMode >= 3.5) {
+      // Diagnostic Mask & Depth-Slice Inspection Mode (?overlay=masks):
+      // Dims source photo and tints FG/MID/BG depth corridors with crisp iso-depth contour lines
+      vec3 baseImg = texture2D(uColorMap, scaledUv).rgb;
+      float dR = texture2D(uDepthMap, clampToRect(scaledUv + vec2(uTexelSize.x * 2.0, 0.0), activeBounds)).r;
+      float dL = texture2D(uDepthMap, clampToRect(scaledUv - vec2(uTexelSize.x * 2.0, 0.0), activeBounds)).r;
+      float dU = texture2D(uDepthMap, clampToRect(scaledUv + vec2(0.0, uTexelSize.y * 2.0), activeBounds)).r;
+      float dD = texture2D(uDepthMap, clampToRect(scaledUv - vec2(0.0, uTexelSize.y * 2.0), activeBounds)).r;
+      float depthGrad = length(vec2(dR - dL, dU - dD));
 
-    // Seamless disocclusion inpaint fill strictly at foreground-to-background tear edges
-    if (uUseInpaintBlend > 0.5 && hit.w > 0.01) {
-      vec3 inpaintedCol = sampleOptics(uInpaintedBgMap, hit.xy, hit.z);
-      finalCol = mix(finalCol, inpaintedCol, hit.w * 0.85);
+      vec3 bgTint = vec3(0.20, 0.45, 0.90);
+      vec3 midTint = vec3(0.14, 0.76, 0.66);
+      vec3 fgTint = vec3(0.95, 0.62, 0.20);
+
+      float midMask = smoothstep(uMidgroundCut - 0.025, uMidgroundCut + 0.025, rawDepth);
+      float fgMask = smoothstep(uForegroundCut - 0.025, uForegroundCut + 0.025, rawDepth);
+      vec3 sliceCol = mix(bgTint, midTint, midMask);
+      sliceCol = mix(sliceCol, fgTint, fgMask);
+
+      float fgIso = 1.0 - smoothstep(0.0, 0.022, abs(rawDepth - uForegroundCut));
+      float midIso = 1.0 - smoothstep(0.0, 0.020, abs(rawDepth - uMidgroundCut));
+      float silhouetteEdge = smoothstep(0.08, 0.22, depthGrad);
+
+      vec3 viz = mix(baseImg * 0.46, sliceCol, 0.36);
+      viz = mix(viz, vec3(0.37, 0.92, 0.83), midIso * 0.85);
+      viz = mix(viz, vec3(0.98, 0.80, 0.36), max(fgIso, silhouetteEdge * 0.7));
+      gl_FragColor = vec4(viz, 1.0);
+      return;
+    }
+
+    vec3 finalCol;
+    if (onStaticGutter) {
+      // Comic gutter: zero parallax, zero VFX bleed (ADR-0004)
+      finalCol = texture2D(uColorMap, clampToRect(croppedUv, fullBounds)).rgb;
+    } else {
+      // 1. Physically restrained cinema parallax scale proportional to active frame/panel span
+      vec2 shift = activeParallax * (uDepthScale * 0.095) * min(uCropScale, panelScale);
+      vec4 hit = raymarchPom(scaledUv, shift, activeBounds);
+
+      // 2. Dual-Phase Flowmap UV Warping (strictly inside masked flow-motion zones; 0 distortion on architecture)
+      float flowBlend = 0.0;
+      float flowActive = 0.0;
+      vec4 flowOff = evaluateFlowMotion(hit.xy, hit.z, activeBounds, flowBlend, flowActive);
+      if (flowActive > 0.005) {
+        vec2 uv0 = clampToRect(hit.xy + flowOff.xy, activeBounds);
+        vec2 uv1 = clampToRect(hit.xy + flowOff.zw, activeBounds);
+        // Protect sharp foreground edges from bleeding into flowing background pixels
+        float d0 = texture2D(uDepthMap, uv0).r;
+        float d1 = texture2D(uDepthMap, uv1).r;
+        if (abs(d0 - hit.z) > 0.16) uv0 = hit.xy;
+        if (abs(d1 - hit.z) > 0.16) uv1 = hit.xy;
+        vec3 col0 = sampleOptics(uColorMap, uv0, hit.z, activeBounds);
+        vec3 col1 = sampleOptics(uColorMap, uv1, hit.z, activeBounds);
+        finalCol = mix(col0, col1, flowBlend);
+      } else {
+        finalCol = sampleOptics(uColorMap, hit.xy, hit.z, activeBounds);
+      }
+
+      // 3. Seamless disocclusion inpaint fill strictly at foreground-to-background tear edges
+      if (uUseInpaintBlend > 0.5 && hit.w > 0.01) {
+        vec3 inpaintedCol = sampleOptics(uInpaintedBgMap, hit.xy, hit.z, activeBounds);
+        finalCol = mix(finalCol, inpaintedCol, hit.w * 0.85);
+      }
+
+      // 3.5 Anchored Puppet-Sway (pendulum / bend / breathe) strictly inside SlimSAM/spatial mask & depth corridor
+      float effectiveDepth = hit.z;
+      if (uFxCount > 0.5) {
+        finalCol = applyPuppetSway(finalCol, hit.xy, effectiveDepth, activeBounds);
+      }
+
+      // 3.8 Z-Occluded Scripted Canvas2D Actors (exact POM parallax lock + per-pixel uDepthMap occlusion)
+      if (uCustomCanvasCount > 0.5) {
+        finalCol = applyCustomCanvasLayers(finalCol, hit.xy, effectiveDepth);
+      }
+
+      // 4. Modular Z-Depth Occluded VFX Compositing Stack (volumetric-fog, god-rays, point-light)
+      if (uFxCount > 0.5) {
+        for (int i = 0; i < 8; i++) {
+          if (float(i) >= uFxCount) break;
+          float fxType = uFxMeta[i].x;
+          if (fxType > 0.5 && fxType < 1.5) {
+            finalCol = applyVolumetricFog(finalCol, hit.xy, effectiveDepth, activeBounds, i);
+          } else if (fxType >= 1.5 && fxType < 2.5) {
+            finalCol = applyGodRays(finalCol, hit.xy, effectiveDepth, activeBounds, i);
+          } else if (fxType >= 2.5 && fxType < 3.5) {
+            finalCol = applyPointLight(finalCol, hit.xy, effectiveDepth, activeBounds, i);
+          }
+        }
+      }
     }
 
     // Subtle cinema vignette
@@ -151,9 +295,9 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     float vig = 1.0 - smoothstep(0.42, 0.98, dist) * (uVignette * 0.52);
     finalCol *= vig;
 
-    if (uOverlayMode >= 2.5) {
+    if (uOverlayMode >= 2.5 && uOverlayMode < 3.5) {
       if (vUv.x < uSplitX) {
-        finalCol = mix(texture2D(uColorMap, clampSafeUv(scaledUv)).rgb, depthToHeatmap(rawDepth), 0.72);
+        finalCol = mix(texture2D(uColorMap, scaledUv).rgb, depthToHeatmap(rawDepth), 0.72);
       }
       float line = 1.0 - smoothstep(0.0, 0.003, abs(vUv.x - uSplitX));
       finalCol = mix(finalCol, vec3(0.90, 0.60, 0.22), line);
@@ -184,6 +328,8 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
   uniform float uIsExploded;
   uniform float uShowRawHoleChecker;
   uniform vec2 uTexelSize;
+  uniform vec2 uCropScale;
+  uniform vec2 uCropOffset;
 
   varying vec2 vUv;
 
@@ -192,7 +338,8 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    vec4 baseSample = texture2D(uLayerMap, vUv);
+    vec2 sampleUv = clampSafeUv(vUv * uCropScale + uCropOffset);
+    vec4 baseSample = texture2D(uLayerMap, sampleUv);
 
     // When showing exploded view or raw disocclusion holes on the background plane,
     // render a subtle technical dark checkerboard wherever the hole was left unfilled
@@ -209,23 +356,23 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
     }
 
     float coc = abs(uLayerDepth - uConvergence) * uDofAmount * (1.0 - uIsExploded * 0.75);
-    vec2 chroma = (vUv - 0.5) * (uChromatic * 0.007 * (0.35 + coc));
+    vec2 chroma = (vUv - 0.5) * (uChromatic * 0.007 * (0.35 + coc)) * uCropScale;
 
     vec3 col;
     if (coc < 0.03) {
-      float r = texture2D(uLayerMap, clampSafeUv(vUv + chroma)).r;
+      float r = texture2D(uLayerMap, clampSafeUv(sampleUv + chroma)).r;
       float g = baseSample.g;
-      float b = texture2D(uLayerMap, clampSafeUv(vUv - chroma)).b;
+      float b = texture2D(uLayerMap, clampSafeUv(sampleUv - chroma)).b;
       col = vec3(r, g, b);
     } else {
       vec2 px = uTexelSize * (coc * 4.5);
       vec4 acc = baseSample * 0.28;
-      acc += texture2D(uLayerMap, clampSafeUv(vUv + vec2( 0.86,  0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(vUv + vec2(-0.86,  0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(vUv + vec2( 0.86, -0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(vUv + vec2(-0.86, -0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(vUv + vec2( 0.00,  1.00) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(vUv + vec2( 0.00, -1.00) * px)) * 0.12;
+      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.86,  0.50) * px)) * 0.12;
+      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2(-0.86,  0.50) * px)) * 0.12;
+      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.86, -0.50) * px)) * 0.12;
+      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2(-0.86, -0.50) * px)) * 0.12;
+      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.00,  1.00) * px)) * 0.12;
+      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.00, -1.00) * px)) * 0.12;
       col = acc.rgb / max(0.001, acc.a);
     }
 
@@ -243,86 +390,5 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
     }
 
     gl_FragColor = vec4(col, baseSample.a);
-  }
-`;
-
-export const PARTICLE_VERTEX_SHADER = /* glsl */ `
-  attribute float aScale;
-  attribute float aPhase;
-  uniform float uTime;
-  uniform float uMode; // 1=dust, 2=mist, 3=rain
-  uniform float uPixelRatio;
-  uniform vec2 uBounds;
-  uniform float uFrameOffsetY;
-
-  varying float vAlpha;
-  varying float vMode;
-
-  void main() {
-    vec3 pos = position;
-    vMode = uMode;
-
-    // Position is stored in normalized [-0.5..0.5] frame coordinates
-    if (uMode < 1.5) {
-      // Delicate drifting sunlit dust motes
-      pos.x += sin(uTime * 0.28 + aPhase) * 0.04;
-      pos.y = mod(pos.y + uTime * 0.02 + 0.5, 1.0) - 0.5;
-      vAlpha = 0.28 + 0.22 * sin(uTime * 1.1 + aPhase * 3.0);
-    } else if (uMode < 2.5) {
-      // Soft atmospheric mist restricted to lower-mid valley zone
-      pos.x = mod(pos.x + uTime * 0.025 + 0.5, 1.0) - 0.5;
-      pos.y = pos.y * 0.55 - 0.12 + sin(uTime * 0.18 + aPhase) * 0.02;
-      vAlpha = 0.065 + 0.03 * sin(uTime * 0.5 + aPhase);
-    } else {
-      // Subtle angled cinema rain streaks
-      float fall = mod(uTime * 0.85 + aPhase, 1.0);
-      pos.y = 0.5 - fall;
-      pos.x = mod(pos.x - fall * 0.07 + 0.5, 1.0) - 0.5;
-      vAlpha = 0.34;
-    }
-
-    // Smoothly fade particles out before touching image border so nothing floats in black letterboxing
-    float edgeFadeX = smoothstep(0.5, 0.38, abs(pos.x));
-    float edgeFadeY = smoothstep(0.5, 0.36, abs(pos.y));
-    vAlpha *= edgeFadeX * edgeFadeY;
-
-    vec3 worldPos = vec3(pos.x * uBounds.x, pos.y * uBounds.y + uFrameOffsetY, pos.z);
-    vec4 mvPos = modelViewMatrix * vec4(worldPos, 1.0);
-    gl_Position = projectionMatrix * mvPos;
-    float baseSize = uMode < 1.5 ? 9.0 : (uMode < 2.5 ? 160.0 : 14.0);
-    gl_PointSize = clamp((baseSize * aScale * uPixelRatio) / max(0.8, -mvPos.z), 2.0, 180.0);
-  }
-`;
-
-export const PARTICLE_FRAGMENT_SHADER = /* glsl */ `
-  precision mediump float;
-  varying float vAlpha;
-  varying float vMode;
-
-  void main() {
-    vec2 c = gl_PointCoord - 0.5;
-    float alpha = 0.0;
-    vec3 color = vec3(1.0);
-
-    if (vMode < 1.5) {
-      // Tiny soft warm dust speck
-      float d = length(c);
-      alpha = pow(smoothstep(0.5, 0.0, d), 2.2) * vAlpha;
-      color = vec3(1.0, 0.90, 0.72);
-    } else if (vMode < 2.5) {
-      // Ultra-soft wide atmospheric cloud puff
-      float d = length(c * vec2(0.7, 1.35));
-      alpha = pow(smoothstep(0.5, 0.0, d), 2.5) * vAlpha;
-      color = vec3(0.84, 0.88, 0.94);
-    } else {
-      // Crisp thin rain streak
-      float x = abs(c.x + c.y * 0.16);
-      float y = abs(c.y);
-      alpha = smoothstep(0.06, 0.01, x) * smoothstep(0.48, 0.08, y) * vAlpha;
-      color = vec3(0.78, 0.88, 0.98);
-    }
-
-    if (alpha < 0.004) discard;
-    gl_FragColor = vec4(color, alpha);
   }
 `;

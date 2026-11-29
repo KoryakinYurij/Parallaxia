@@ -95,5 +95,59 @@
         "softness": 0.025
       }
     ]
-  }
+  },
+  "effects": [
+    {
+      "id": "alley-paper-lantern",
+      "label": "Свет бумажного фонаря",
+      "type": "point-light",
+      "origin": [0.27, 0.23],
+      "depthRange": [0.46, 0.99],
+      "depthFeather": 0.08,
+      "lightZ": 0.94,
+      "radius": 0.34,
+      "intensity": 0.9,
+      "color": "#ff7a52",
+      "opacity": 0.82,
+      "blendMode": "screen",
+      "flicker": 0.16,
+      "flickerSpeed": 1.6,
+      "normalStrength": 1.35,
+      "coreGlow": 0.5
+    },
+    {
+      "id": "alley-neon-mist",
+      "label": "Неоновая дымка переулка",
+      "type": "volumetric-fog",
+      "depthRange": [0.04, 0.38],
+      "depthFeather": 0.07,
+      "rect": { "x": 0.30, "y": 0.08, "w": 0.48, "h": 0.64, "feather": 0.09 },
+      "color": "#6aa8dc",
+      "opacity": 0.48,
+      "blendMode": "screen",
+      "density": 0.78,
+      "scale": 3.6,
+      "wind": [0.015, -0.008],
+      "lightWrap": 0.4,
+      "blackLevel": "#070b14",
+      "grain": 0.025,
+      "turbulence": 0.42
+    },
+    {
+      "id": "alley-depth-rain",
+      "label": "Ночной дождь в глубине",
+      "type": "depth-particles",
+      "preset": "rain",
+      "depthRange": [0.14, 0.80],
+      "depthFeather": 0.07,
+      "color": "#b8dcff",
+      "opacity": 0.68,
+      "count": 56,
+      "size": 1.0,
+      "velocity": [-0.032, 0.34],
+      "turbulence": 0.18,
+      "softDepthFade": 0.09,
+      "lightBoost": 1.5
+    }
+  ]
 }

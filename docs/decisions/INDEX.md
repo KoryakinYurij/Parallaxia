@@ -1,0 +1,14 @@
+# Architecture Decision Log (Index)
+
+> **Rule:** One immutable file per decision (`NNNN-short-title.md`). Never edit accepted verdicts—create a new ADR and update its status here to `Superseded by ADR-NNNN`.
+> **Scaling Cap (`<50` lines):** If `INDEX.md` grows past ~50 rows, move old `Superseded` / `Deprecated` rows to `docs/archive/DECISIONS-ARCHIVE.md`.
+> **Agent Usage:** Scan this table first, then open **only** the ADR files relevant to the area you are modifying.
+
+| ID | Title | Status | Scope / Area | Key Invariant (Do Not Break) |
+| :--- | :--- | :--- | :--- | :--- |
+| [ADR-0001](./0001-declarative-scene-manifests.md) | Declarative JSON Scene Registry | `Accepted` | `src/scenes/`, `depthPipeline.ts`, `vite.config.ts` | New scenes are added via `src/scenes/*.json` + `/src/assets/images/*` without TS edits; all manifests must pass `depthPipeline.test.ts`. |
+| [ADR-0002](./0002-hybrid-pom-ldi-webgl-engine.md) | Hybrid POM + LDI WebGL Engine & Software-GL Loop | `Accepted` | `ParallaxViewport.tsx`, `shaders.ts`, `imageProcessor.ts` | Mount `WebGLRenderer` once (`useEffect(..., [])`), keep software-GL `afterDraw()` pacing, and never trigger 60Hz React `setState` in the render loop. |
+| [ADR-0003](./0003-local-onnx-depth-and-9x16-framing.md) | Local Server-Side ONNX Depth & 9:16 Framing | `Accepted` *(consumer preset focus superseded by ADR-0006)* | `server.ts`, `depthService.ts`, `shaders.ts`, `ParallaxViewport.tsx` | Keep `depthService.ts` server-only (never import in client), bound processing by longest edge, and crop PNG/WebM/MP4 exports strictly to the active matte rectangle. |
+| [ADR-0004](./0004-multi-panel-comic-pipeline.md) | Multi-Panel Comic Pipeline & Zero-Bleed Shader | `Accepted` | `depthPipeline.ts`, `depthService.ts`, `shaders.ts`, `ParallaxViewport.tsx` | Clamp per-panel POM/bokeh/FX UV strictly within `uPanelRects[k]` with static gutters, keep `sharp` 1-channel depth resizes channel-stride-safe, and sync HTML guides imperatively via ref. |
+| [ADR-0005](./0005-living-effects-and-webcodecs-mp4-export.md) | Living Atmospheric Effects & Deterministic WebCodecs MP4 Export | `Partially Superseded by ADR-0006` | `videoExporter.ts`, `shaders.ts`, `ParallaxViewport.tsx`, `ExportModal.tsx` | Flat global particle/ray/sway overlays are superseded by ADR-0006; **retained:** `exportingRef` guard for deterministic MP4 export & `ExportModal` banner reset guard. |
+| [ADR-0006](./0006-agent-first-vfx-compositing-architecture.md) | Agent-First 2.5D VFX Compositing Architecture | `Accepted` | `scripts/`, `server.ts`, `src/engine/`, `src/scenes/`, `src/components/` | All VFX layers must respect `uDepthMap` occlusion and/or spatial masks (no flat global overlays); keep ONNX models (`Depth V2`, `SlimSAM`, `RMBG-1.4`) strictly server/CLI-side and rendering in WebGL2 GLSL. |

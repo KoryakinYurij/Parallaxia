@@ -1,11 +1,13 @@
 import {
   applyDepthContrast,
   buildLdiLayers,
+  computeBoundedDimensions,
   depthBufferToGrayscaleRgba,
   depthBufferToHeatmapRgba,
   disocclusionMaskToRgba,
   guidedFilterDepth,
   inpaintBackgroundPlate,
+  softenDepthCliffs,
   synthesizeDepthBuffer,
 } from './depthPipeline';
 import type { InpaintAlgorithm, SceneDepthBlueprint } from './types';
@@ -34,8 +36,17 @@ export interface ComputedLdiAssets {
   usingCleanPlate: boolean;
 }
 
-const MAX_DISPLAY_WIDTH = 1280;
-const PROC_WIDTH = 320;
+export interface AiDepthResult {
+  depthDataUrl: string;
+  width: number;
+  height: number;
+  durationMs: number;
+  model: string;
+  panelCount: number;
+}
+
+const MAX_DISPLAY_DIM = 1440;
+const MAX_PROC_DIM = 320;
 
 export function loadImageElement(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -54,8 +65,10 @@ export async function prepareImageAssets(imageUrl: string): Promise<LoadedImageA
   const naturalH = Math.max(1, img.naturalHeight || img.height);
   const aspectRatio = naturalW / naturalH;
 
-  const displayWidth = Math.min(MAX_DISPLAY_WIDTH, naturalW);
-  const displayHeight = Math.max(1, Math.round(displayWidth / aspectRatio));
+  // Bound the LONGEST edge so both 9:16 vertical stories and 16:9 landscapes stay fast and sharp
+  const displayDims = computeBoundedDimensions(naturalW, naturalH, MAX_DISPLAY_DIM, 64);
+  const displayWidth = displayDims.width;
+  const displayHeight = displayDims.height;
 
   const sourceCanvas = document.createElement('canvas');
   sourceCanvas.width = displayWidth;
@@ -64,8 +77,9 @@ export async function prepareImageAssets(imageUrl: string): Promise<LoadedImageA
   if (!sCtx) throw new Error('2D Canvas context unavailable');
   sCtx.drawImage(img, 0, 0, displayWidth, displayHeight);
 
-  const procWidth = PROC_WIDTH;
-  const procHeight = Math.max(64, Math.round(PROC_WIDTH / aspectRatio));
+  const procDims = computeBoundedDimensions(naturalW, naturalH, MAX_PROC_DIM, 64);
+  const procWidth = procDims.width;
+  const procHeight = procDims.height;
   const procCanvas = document.createElement('canvas');
   procCanvas.width = procWidth;
   procCanvas.height = procHeight;
@@ -86,17 +100,62 @@ export async function prepareImageAssets(imageUrl: string): Promise<LoadedImageA
 }
 
 /**
- * Loads an external grayscale depth map PNG/JPG (bright = near, dark = far),
- * normalizes to [0..1] at processing resolution, and optionally refines edges
- * with the 3-channel RGB Guided Image Filter against the original photograph.
+ * Calls the local server-side Depth Anything V2 Small (ONNX) endpoint to estimate
+ * an automatic grayscale depth map for any uploaded photo, illustration, or multi-panel comic.
+ */
+export async function requestAiDepthEstimation(
+  imageInput: string,
+  signal?: AbortSignal,
+  panels?: ReadonlyArray<{ x: number; y: number; w: number; h: number }>,
+): Promise<AiDepthResult> {
+  const body: Record<string, unknown> = { image: imageInput };
+  if (panels && panels.length >= 2) {
+    body.panels = panels.map((p) => ({ x: p.x, y: p.y, w: p.w, h: p.h }));
+  }
+
+  const response = await fetch('/api/depth-estimate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as Partial<AiDepthResult> & {
+    error?: string;
+  };
+  if (!response.ok || !payload.depthDataUrl) {
+    throw new Error(payload.error || 'Не удалось рассчитать AI-карту глубины.');
+  }
+
+  return {
+    depthDataUrl: payload.depthDataUrl,
+    width: payload.width ?? 0,
+    height: payload.height ?? 0,
+    durationMs: payload.durationMs ?? 0,
+    model: payload.model ?? 'Depth Anything V2 Small',
+    panelCount: payload.panelCount ?? 1,
+  };
+}
+
+/**
+ * Loads an external or AI-generated grayscale depth map PNG/JPG (bright = near, dark = far),
+ * normalizes to [0..1] at processing resolution, optionally snaps edges via the 3-channel
+ * RGB Guided Image Filter, and softly cushions extreme cliffs to eliminate rubber artifacts.
  */
 export async function loadExternalDepthBuffer(params: {
   depthMapUrl: string;
   assets: LoadedImageAssets;
   applyGuidedSnap?: boolean;
   invert?: boolean;
+  softenCliffs?: boolean;
 }): Promise<Float32Array> {
-  const { depthMapUrl, assets, applyGuidedSnap = true, invert = false } = params;
+  const {
+    depthMapUrl,
+    assets,
+    applyGuidedSnap = true,
+    invert = false,
+    softenCliffs = true,
+  } = params;
   const img = await loadImageElement(depthMapUrl);
   const canvas = document.createElement('canvas');
   canvas.width = assets.procWidth;
@@ -114,9 +173,13 @@ export async function loadExternalDepthBuffer(params: {
     raw[i] = invert ? 1 - lum : lum;
   }
 
-  return applyGuidedSnap
+  const snapped = applyGuidedSnap
     ? guidedFilterDepth(raw, assets.procRgba, assets.procWidth, assets.procHeight, 5, 0.003)
     : raw;
+
+  return softenCliffs
+    ? softenDepthCliffs(snapped, assets.procWidth, assets.procHeight, 2)
+    : snapped;
 }
 
 /**
@@ -224,7 +287,6 @@ function buildHighResBackgroundPlate(
 
   if (algorithm !== 'none') {
     if (cleanPlateCanvas) {
-      // Studio-grade generative Clean Plate fills disocclusion holes with crisp HD detail!
       ctx.drawImage(cleanPlateCanvas, 0, 0, out.width, out.height);
     } else {
       const inpaintedCanvas = rgbaToCanvas(inpaintedLowResRgba, procWidth, procHeight);

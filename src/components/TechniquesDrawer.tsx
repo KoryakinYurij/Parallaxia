@@ -33,8 +33,8 @@ export function TechniquesDrawer({ open, onClose, onApplyTechnique }: Techniques
               Профессиональные методики 2.5D-анимации
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-[#9AA4B4]">
-              Пять ключевых техник из пайплайнов VFX-студий (After Effects, Nuke, DepthFlow,
-              3D Photo Inpainting). Любую методику можно сразу применить к текущей сцене.
+              Шесть ключевых техник из пайплайнов VFX-студий (After Effects, Nuke, DepthFlow,
+              3D Photo Inpainting, WebCodecs MP4). Любую методику можно сразу применить к текущей сцене.
             </p>
           </div>
           <button

@@ -9,10 +9,13 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "analyze-photo": "tsx scripts/analyze-photo.ts",
+    "extract-mask": "tsx scripts/extract-mask.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@huggingface/transformers": "^4.3.2",
     "@tailwindcss/vite": "^4.3.3",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.1.1",
@@ -20,6 +23,7 @@
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "mp4-muxer": "^5.2.2",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "three": "^0.187.0",

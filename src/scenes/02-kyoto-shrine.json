@@ -4,13 +4,14 @@
   "title": "Храм Киото",
   "category": "Архитектура · Сумерки",
   "imageUrl": "/src/assets/images/scene_kyoto_shrine_1795441166722.jpg",
+  "depthMapUrl": "/src/assets/images/kyoto_shrine_depth.png",
   "aspectRatio": 1.7777777778,
   "defaultMotion": "dolly-zoom",
   "defaultAtmosphere": "dust",
-  "defaultConvergence": 0.54,
-  "defaultForegroundCut": 0.7,
-  "defaultMidgroundCut": 0.36,
-  "cinematographyNote": "Долли-зум удерживает красный мост в фокусе, тогда как каменный фонарь и ветви клёна выдвигаются вперёд с плавным переходом вдоль каменной дорожки.",
+  "defaultConvergence": 0.63,
+  "defaultForegroundCut": 0.79,
+  "defaultMidgroundCut": 0.26,
+  "cinematographyNote": "ONNX Depth Anything V2 + 5 VFX-слоёв: свет фонаря на красном мосту (L1), тёплый огонёк внутри ниши каменного фонаря, туман у храма, рябь пруда и листья клёна.",
   "blueprint": {
     "horizonY": 0.32,
     "groundSlope": 0.44,
@@ -141,5 +142,98 @@
         "lumaMax": 0.48
       }
     ]
-  }
+  },
+  "effects": [
+    {
+      "id": "kyoto-bridge-lantern",
+      "label": "Фонарь на красном мосту",
+      "type": "point-light",
+      "origin": [0.643, 0.618],
+      "depthRange": [0.34, 0.82],
+      "depthFeather": 0.08,
+      "lightZ": 0.48,
+      "radius": 0.28,
+      "intensity": 0.94,
+      "color": "#ffae54",
+      "opacity": 0.86,
+      "blendMode": "screen",
+      "flicker": 0.22,
+      "flickerSpeed": 1.85,
+      "normalStrength": 1.35,
+      "coreGlow": 0.56
+    },
+    {
+      "id": "kyoto-stone-lantern",
+      "label": "Огонёк в нише каменного фонаря",
+      "type": "point-light",
+      "origin": [0.285, 0.542],
+      "depthRange": [0.76, 0.98],
+      "depthFeather": 0.06,
+      "lightZ": 0.90,
+      "radius": 0.16,
+      "intensity": 0.62,
+      "color": "#ff9a42",
+      "opacity": 0.78,
+      "blendMode": "screen",
+      "flicker": 0.30,
+      "flickerSpeed": 2.35,
+      "normalStrength": 1.25,
+      "coreGlow": 0.48
+    },
+    {
+      "id": "kyoto-shrine-mist",
+      "label": "Вечерний туман у храма",
+      "type": "volumetric-fog",
+      "depthRange": [0.02, 0.28],
+      "depthFeather": 0.06,
+      "rect": { "x": 0.28, "y": 0.14, "w": 0.70, "h": 0.46, "feather": 0.09 },
+      "color": "#7ca2cf",
+      "opacity": 0.44,
+      "blendMode": "screen",
+      "density": 0.74,
+      "scale": 3.4,
+      "wind": [0.018, -0.002],
+      "lightWrap": 0.42,
+      "blackLevel": "#020201",
+      "grain": 0.02,
+      "turbulence": 0.35
+    },
+    {
+      "id": "kyoto-pond-flow",
+      "label": "Течение воды в пруду",
+      "type": "flow-motion",
+      "depthRange": [0.12, 0.58],
+      "depthFeather": 0.05,
+      "polygon": [
+        [0.32, 0.50],
+        [0.56, 0.50],
+        [0.52, 0.78],
+        [0.32, 0.78]
+      ],
+      "polygonFeather": 0.04,
+      "direction": [0.8, 0.12],
+      "strength": 0.008,
+      "cycleSec": 5.5,
+      "noiseScale": 4.2,
+      "turbulence": 0.32,
+      "opacity": 0.85
+    },
+    {
+      "id": "kyoto-maple-petals",
+      "label": "Осенние листья клёна",
+      "type": "depth-particles",
+      "preset": "petals",
+      "depthRange": [0.24, 0.88],
+      "depthFeather": 0.07,
+      "color": "#e86e46",
+      "secondaryColor": "#ffb874",
+      "opacity": 0.78,
+      "count": 30,
+      "size": 1.1,
+      "velocity": [0.028, 0.055],
+      "turbulence": 0.65,
+      "softDepthFade": 0.08,
+      "lightBoost": 1.35
+    }
+  ]
 }

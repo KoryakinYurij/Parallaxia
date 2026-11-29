@@ -4,13 +4,14 @@
   "title": "Ателье у окна",
   "category": "Интерьер · Предметка",
   "imageUrl": "/src/assets/images/scene_botanical_atelier_1795441167857.jpg",
+  "depthMapUrl": "/src/assets/images/botanical_atelier_depth.png",
   "aspectRatio": 1.7777777778,
   "defaultMotion": "truck",
   "defaultAtmosphere": "dust",
-  "defaultConvergence": 0.56,
-  "defaultForegroundCut": 0.74,
+  "defaultConvergence": 0.61,
+  "defaultForegroundCut": 0.71,
   "defaultMidgroundCut": 0.36,
-  "cinematographyNote": "Плавная геометрия комнаты: дубовый верстак и ваза с оливой на переднем плане, мольберт и пол уходят вглубь, а пейзаж за арочным окном остаётся на дальнем плане.",
+  "cinematographyNote": "Depth Anything V2 + SlimSAM-маска ветвей оливы: бесшовные лучи и тёплая дымка из арочного окна (L1), лёгкий бриз строго по листьям оливы (без искажения вазы и стен) и пылинки в солнечном потоке.",
   "blueprint": {
     "horizonY": 0.46,
     "groundSlope": 0.38,
@@ -179,5 +180,73 @@
         "lumaMax": 0.52
       }
     ]
-  }
+  },
+  "effects": [
+    {
+      "id": "atelier-window-rays",
+      "label": "Солнечные лучи из арочного окна",
+      "type": "god-rays",
+      "origin": [0.855, 0.14],
+      "depthRange": [0.0, 0.62],
+      "depthFeather": 0.07,
+      "color": "#ffe7b8",
+      "opacity": 0.46,
+      "blendMode": "screen",
+      "decay": 0.94,
+      "spread": 0.78,
+      "rayCount": 6,
+      "weight": 0.92,
+      "shimmer": 0.26
+    },
+    {
+      "id": "atelier-window-haze",
+      "label": "Тёплая солнечная дымка у окна",
+      "type": "volumetric-fog",
+      "depthRange": [0.0, 0.42],
+      "depthFeather": 0.06,
+      "rect": { "x": 0.52, "y": 0.02, "w": 0.48, "h": 0.64, "feather": 0.1 },
+      "color": "#f2dfbc",
+      "opacity": 0.30,
+      "blendMode": "screen",
+      "density": 0.64,
+      "scale": 3.0,
+      "wind": [-0.016, 0.005],
+      "lightWrap": 0.36,
+      "blackLevel": "#010201",
+      "grain": 0.018,
+      "turbulence": 0.32
+    },
+    {
+      "id": "atelier-olive-breeze",
+      "label": "Лёгкий бриз по ветвям оливы (SlimSAM)",
+      "type": "flow-motion",
+      "depthRange": [0.55, 0.94],
+      "depthFeather": 0.05,
+      "maskUrl": "/src/assets/images/botanical_atelier_mask_olive.png",
+      "rect": { "x": 0.02, "y": 0.12, "w": 0.46, "h": 0.46, "feather": 0.04 },
+      "direction": [-0.72, -0.24],
+      "strength": 0.009,
+      "cycleSec": 5.2,
+      "noiseScale": 4.0,
+      "turbulence": 0.45,
+      "opacity": 0.85
+    },
+    {
+      "id": "atelier-sunlit-dust",
+      "label": "Пылинки в солнечном свете",
+      "type": "depth-particles",
+      "preset": "dust",
+      "rect": { "x": 0.26, "y": 0.08, "w": 0.72, "h": 0.76, "feather": 0.08 },
+      "depthRange": [0.18, 0.82],
+      "depthFeather": 0.07,
+      "color": "#fff0cc",
+      "opacity": 0.64,
+      "count": 38,
+      "size": 0.92,
+      "velocity": [-0.014, 0.01],
+      "turbulence": 0.5,
+      "softDepthFade": 0.08,
+      "lightBoost": 1.65
+    }
+  ]
 }

@@ -2,14 +2,22 @@ import type {
   AtmosphereMode,
   CameraMotionPreset,
   CameraRigState,
+  ComicDetectionResult,
+  ComicLayoutPreset,
+  ComicPanelRect,
+  ComicPlaybackMode,
+  ComicTourCameraState,
+  CoverCropTransform,
   DepthBrushTool,
   DepthRegionSpec,
+  FrameAspectPreset,
   InpaintAlgorithm,
   InpaintResult,
   LdiSplitResult,
   SceneDepthBlueprint,
   StudioScenePreset,
 } from './types';
+import { parseSceneEffects } from './effects/schema';
 
 export function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value;
@@ -1188,7 +1196,14 @@ const VALID_MOTIONS: ReadonlySet<CameraMotionPreset> = new Set([
   'pointer',
 ]);
 
-const VALID_ATMOS: ReadonlySet<AtmosphereMode> = new Set(['none', 'dust', 'mist', 'rain']);
+const VALID_ATMOS: ReadonlySet<AtmosphereMode> = new Set([
+  'none',
+  'dust',
+  'mist',
+  'rain',
+  'snow',
+  'embers',
+]);
 
 function parseDepthRegion(raw: unknown): DepthRegionSpec | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -1344,6 +1359,45 @@ export function parseAndValidateSceneManifest(
     ? (obj.defaultAtmosphere as AtmosphereMode)
     : 'none';
 
+  const validComicModes: ReadonlySet<ComicPlaybackMode> = new Set([
+    'off',
+    'living-page',
+    'cinema-tour',
+  ]);
+  const parsedPanels: ComicPanelRect[] = [];
+  if (Array.isArray(obj.comicPanels)) {
+    for (let i = 0; i < Math.min(4, obj.comicPanels.length); i++) {
+      const p = obj.comicPanels[i] as Record<string, unknown>;
+      if (
+        p &&
+        typeof p === 'object' &&
+        typeof p.x === 'number' &&
+        typeof p.y === 'number' &&
+        typeof p.w === 'number' &&
+        typeof p.h === 'number' &&
+        p.w >= 0.08 &&
+        p.h >= 0.08
+      ) {
+        const x = clamp(p.x, 0, 0.92);
+        const y = clamp(p.y, 0, 0.92);
+        parsedPanels.push({
+          id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `panel-${i + 1}`,
+          label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : `Кадр ${i + 1}`,
+          x,
+          y,
+          w: clamp(p.w, 0.08, 1 - x),
+          h: clamp(p.h, 0.08, 1 - y),
+        });
+      }
+    }
+  }
+  const defaultComicMode = validComicModes.has(obj.defaultComicMode as ComicPlaybackMode)
+    ? (obj.defaultComicMode as ComicPlaybackMode)
+    : undefined;
+
+  const effectsResult = parseSceneEffects(obj.effects);
+  if (!effectsResult.ok) return effectsResult;
+
   return {
     ok: true,
     manifest: {
@@ -1358,6 +1412,8 @@ export function parseAndValidateSceneManifest(
       ...(typeof obj.cleanPlateUrl === 'string' && obj.cleanPlateUrl.trim()
         ? { cleanPlateUrl: obj.cleanPlateUrl.trim() }
         : {}),
+      ...(parsedPanels.length >= 2 ? { comicPanels: parsedPanels } : {}),
+      ...(defaultComicMode ? { defaultComicMode } : {}),
       aspectRatio:
         typeof obj.aspectRatio === 'number' && obj.aspectRatio > 0.2 && obj.aspectRatio < 5
           ? obj.aspectRatio
@@ -1376,6 +1432,16 @@ export function parseAndValidateSceneManifest(
         typeof obj.defaultMidgroundCut === 'number'
           ? clamp(obj.defaultMidgroundCut, 0.1, 0.65)
           : 0.34,
+      ...(typeof obj.defaultParallaxStrength === 'number' && Number.isFinite(obj.defaultParallaxStrength)
+        ? { defaultParallaxStrength: clamp(obj.defaultParallaxStrength, 0.1, 1.2) }
+        : {}),
+      ...(typeof obj.defaultLightRays === 'number' && Number.isFinite(obj.defaultLightRays)
+        ? { defaultLightRays: clamp(obj.defaultLightRays, 0, 1) }
+        : {}),
+      ...(typeof obj.defaultAmbientSway === 'number' && Number.isFinite(obj.defaultAmbientSway)
+        ? { defaultAmbientSway: clamp(obj.defaultAmbientSway, 0, 1) }
+        : {}),
+      ...(effectsResult.effects.length > 0 ? { effects: effectsResult.effects } : {}),
       cinematographyNote:
         typeof obj.cinematographyNote === 'string' && obj.cinematographyNote.trim()
           ? obj.cinematographyNote.trim()
@@ -1455,3 +1521,741 @@ export function disocclusionMaskToRgba(mask: Uint8Array): Uint8ClampedArray {
   }
   return out;
 }
+
+/**
+ * Scales natural image dimensions so the LONGEST edge never exceeds maxDim,
+ * preserving exact aspect ratio for both vertical 9:16 and horizontal 16:9 frames.
+ */
+export function computeBoundedDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxDim: number,
+  minDim = 64,
+): { width: number; height: number } {
+  const nw = Math.max(1, naturalWidth);
+  const nh = Math.max(1, naturalHeight);
+  const longest = Math.max(nw, nh);
+  const scale = Math.min(1, maxDim / longest);
+  return {
+    width: Math.max(minDim, Math.round(nw * scale)),
+    height: Math.max(minDim, Math.round(nh * scale)),
+  };
+}
+
+/**
+ * Resolves the target display/export aspect ratio from a preset or falls back to sourceAspect.
+ */
+export function resolveTargetAspect(
+  frameAspect: FrameAspectPreset,
+  sourceAspect: number,
+): number {
+  const safeSrc = Number.isFinite(sourceAspect) && sourceAspect > 0.1 ? sourceAspect : 16 / 9;
+  switch (frameAspect) {
+    case '9:16':
+      return 9 / 16;
+    case '1:1':
+      return 1;
+    case '16:9':
+      return 16 / 9;
+    case 'original':
+    default:
+      return safeSrc;
+  }
+}
+
+/**
+ * Computes centered CSS object-fit: cover UV transform so an image of sourceAspect
+ * fills a frame of targetAspect with zero stretching and zero black bars.
+ */
+export function computeCoverCropTransform(
+  sourceAspect: number,
+  targetAspect: number,
+): CoverCropTransform {
+  const src = Math.max(0.1, sourceAspect);
+  const dst = Math.max(0.1, targetAspect);
+  if (Math.abs(src - dst) < 0.002) {
+    return { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
+  }
+  if (src > dst) {
+    // Source is wider than target (e.g. 16:9 image cropped to 9:16 portrait)
+    const scaleX = dst / src;
+    return {
+      scaleX,
+      scaleY: 1,
+      offsetX: (1 - scaleX) * 0.5,
+      offsetY: 0,
+    };
+  }
+  // Source is taller than target (e.g. 9:16 image cropped to 16:9 landscape)
+  const scaleY = src / dst;
+  return {
+    scaleX: 1,
+    scaleY,
+    offsetX: 0,
+    offsetY: (1 - scaleY) * 0.5,
+  };
+}
+
+/**
+ * Computes even-numbered pixel export dimensions matching targetAspect (ideal for Reels/Shorts 9:16).
+ */
+export function computeExportDimensions(
+  targetAspect: number,
+  maxLongEdge = 1280,
+): { width: number; height: number } {
+  const safeAspect = clamp(Number.isFinite(targetAspect) ? targetAspect : 9 / 16, 0.25, 4);
+  let w: number;
+  let h: number;
+  if (safeAspect >= 1) {
+    w = maxLongEdge;
+    h = maxLongEdge / safeAspect;
+  } else {
+    h = maxLongEdge;
+    w = maxLongEdge * safeAspect;
+  }
+  const even = (n: number) => Math.max(64, Math.round(n / 2) * 2);
+  return { width: even(w), height: even(h) };
+}
+
+/**
+ * Robustly normalizes raw neural depth tensors (e.g. Depth Anything V2 float32 disparity)
+ * into [0..1] using p1.5..p98.5 percentile clamping so single outlier pixels never crush depth contrast.
+ */
+export function normalizeAiDepthBuffer(
+  rawValues: ArrayLike<number>,
+  width: number,
+  height: number,
+): Float32Array {
+  const total = Math.max(0, width * height);
+  const out = new Float32Array(total);
+  if (total === 0) return out;
+
+  const stride = Math.max(1, Math.floor(total / 8192));
+  const samples: number[] = [];
+  for (let i = 0; i < total; i += stride) {
+    const v = rawValues[i];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      samples.push(v);
+    }
+  }
+  if (samples.length === 0) {
+    out.fill(0.5);
+    return out;
+  }
+
+  samples.sort((a, b) => a - b);
+  const low = samples[Math.floor(samples.length * 0.015)];
+  const high = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.985))];
+  const span = high - low;
+
+  if (span < 1e-5) {
+    out.fill(0.5);
+    return out;
+  }
+
+  for (let i = 0; i < total; i++) {
+    const v = rawValues[i];
+    const safe = typeof v === 'number' && Number.isFinite(v) ? v : low;
+    const linear = clamp((safe - low) / span, 0, 1);
+    // Disparity is inverse-depth (1/z); a gentle gamma lift separates midground architecture cleanly
+    const lifted = Math.pow(linear, 0.72);
+    out[i] = clamp(0.02 + lifted * 0.96, 0.02, 0.98);
+  }
+  return out;
+}
+
+/**
+ * Gentle anti-artifact smoothing of harsh vertical depth cliffs so POM raymarching
+ * avoids rubber-stretching edges while preserving foreground volume.
+ */
+export function softenDepthCliffs(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  radius = 2,
+): Float32Array {
+  if (radius <= 0 || width < 4 || height < 4) return new Float32Array(depth);
+  const blurred = boxFilterMean(depth, width, height, radius);
+  const out = new Float32Array(depth.length);
+  for (let i = 0; i < depth.length; i++) {
+    // Preserve foreground maxima slightly (dilation bias) while rounding extreme cliffs
+    const d = depth[i];
+    const b = blurred[i];
+    const cliff = Math.abs(d - b);
+    const blend = clamp(cliff * 2.1, 0.12, 0.52);
+    out[i] = clamp(d * (1 - blend) + Math.max(b, d * 0.92) * blend, 0, 1);
+  }
+  return out;
+}
+
+/**
+ * Converts a top-left image-space ComicPanelRect into WebGL bottom-left UV bounds [uMin, vMin, uMax, vMax].
+ */
+export function panelRectToWebGlUv(
+  panel: ComicPanelRect,
+): [number, number, number, number] {
+  const uMin = clamp(panel.x, 0, 1);
+  const uMax = clamp(panel.x + panel.w, uMin + 0.02, 1);
+  const vMin = clamp(1 - (panel.y + panel.h), 0, 1);
+  const vMax = clamp(1 - panel.y, vMin + 0.02, 1);
+  return [uMin, vMin, uMax, vMax];
+}
+
+interface LineStats {
+  meanLum: number;
+  stdRgb: number;
+  meanGrad: number;
+}
+
+function measureHorizontalLine(
+  rgba: Uint8ClampedArray,
+  width: number,
+  y: number,
+  x0: number,
+  x1: number,
+): LineStats {
+  const count = Math.max(1, x1 - x0);
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let sumLum = 0;
+  let sumGrad = 0;
+  let prevR = 0;
+  let prevG = 0;
+  let prevB = 0;
+
+  for (let x = x0; x < x1; x++) {
+    const idx = (y * width + x) * 4;
+    const r = rgba[idx];
+    const g = rgba[idx + 1];
+    const b = rgba[idx + 2];
+    sumR += r;
+    sumG += g;
+    sumB += b;
+    sumLum += 0.299 * r + 0.587 * g + 0.114 * b;
+    if (x > x0) {
+      sumGrad += (Math.abs(r - prevR) + Math.abs(g - prevG) + Math.abs(b - prevB)) / 3;
+    }
+    prevR = r;
+    prevG = g;
+    prevB = b;
+  }
+
+  const mR = sumR / count;
+  const mG = sumG / count;
+  const mB = sumB / count;
+  let varSum = 0;
+  for (let x = x0; x < x1; x++) {
+    const idx = (y * width + x) * 4;
+    const dr = rgba[idx] - mR;
+    const dg = rgba[idx + 1] - mG;
+    const db = rgba[idx + 2] - mB;
+    varSum += (dr * dr + dg * dg + db * db) / 3;
+  }
+
+  return {
+    meanLum: sumLum / count,
+    stdRgb: Math.sqrt(varSum / count),
+    meanGrad: count > 1 ? sumGrad / (count - 1) : 0,
+  };
+}
+
+function measureVerticalLine(
+  rgba: Uint8ClampedArray,
+  width: number,
+  x: number,
+  y0: number,
+  y1: number,
+): LineStats {
+  const count = Math.max(1, y1 - y0);
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let sumLum = 0;
+  let sumGrad = 0;
+  let prevR = 0;
+  let prevG = 0;
+  let prevB = 0;
+
+  for (let y = y0; y < y1; y++) {
+    const idx = (y * width + x) * 4;
+    const r = rgba[idx];
+    const g = rgba[idx + 1];
+    const b = rgba[idx + 2];
+    sumR += r;
+    sumG += g;
+    sumB += b;
+    sumLum += 0.299 * r + 0.587 * g + 0.114 * b;
+    if (y > y0) {
+      sumGrad += (Math.abs(r - prevR) + Math.abs(g - prevG) + Math.abs(b - prevB)) / 3;
+    }
+    prevR = r;
+    prevG = g;
+    prevB = b;
+  }
+
+  const mR = sumR / count;
+  const mG = sumG / count;
+  const mB = sumB / count;
+  let varSum = 0;
+  for (let y = y0; y < y1; y++) {
+    const idx = (y * width + x) * 4;
+    const dr = rgba[idx] - mR;
+    const dg = rgba[idx + 1] - mG;
+    const db = rgba[idx + 2] - mB;
+    varSum += (dr * dr + dg * dg + db * db) / 3;
+  }
+
+  return {
+    meanLum: sumLum / count,
+    stdRgb: Math.sqrt(varSum / count),
+    meanGrad: count > 1 ? sumGrad / (count - 1) : 0,
+  };
+}
+
+function isGutterLine(stats: LineStats): boolean {
+  // Classic white, pure black, or razor-uniform solid comic gutter / panel border line
+  const isBrightGutter = stats.meanLum >= 205 && stats.stdRgb <= 20 && stats.meanGrad <= 6.5;
+  const isDarkGutter = stats.meanLum <= 24 && stats.stdRgb <= 6.5 && stats.meanGrad <= 1.8;
+  const isUniformStrip = stats.stdRgb <= 5.5 && stats.meanGrad <= 1.8;
+  return isBrightGutter || isDarkGutter || isUniformStrip;
+}
+
+function measureBoxTexture(
+  rgba: Uint8ClampedArray,
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): number {
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 24));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 24));
+  let count = 0;
+  let sumLum = 0;
+  let sumSq = 0;
+  for (let y = y0; y < y1; y += stepY) {
+    for (let x = x0; x < x1; x += stepX) {
+      const idx = (y * width + x) * 4;
+      const lum = 0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2];
+      sumLum += lum;
+      sumSq += lum * lum;
+      count++;
+    }
+  }
+  if (count < 4) return 0;
+  const mean = sumLum / count;
+  return Math.sqrt(Math.max(0, sumSq / count - mean * mean));
+}
+
+function findSegmentsFromGutterMask(
+  gutterFlags: Uint8Array,
+  startIdx: number,
+  endIdx: number,
+  minSegmentLen: number,
+  minGutterLen: number,
+): Array<[number, number]> {
+  const span = endIdx - startIdx;
+  if (span < minSegmentLen * 2) return [[startIdx, endIdx]];
+
+  // Collect interior gutter bands (at least 14% away from outer edges)
+  const edgePad = Math.max(minSegmentLen, Math.floor(span * 0.14));
+  const gutters: Array<[number, number]> = [];
+  let runStart = -1;
+
+  for (let i = startIdx + edgePad; i < endIdx - edgePad; i++) {
+    if (gutterFlags[i]) {
+      if (runStart < 0) runStart = i;
+    } else if (runStart >= 0) {
+      if (i - runStart >= minGutterLen) {
+        gutters.push([runStart, i]);
+      }
+      runStart = -1;
+    }
+  }
+  if (runStart >= 0 && endIdx - edgePad - runStart >= minGutterLen) {
+    gutters.push([runStart, endIdx - edgePad]);
+  }
+
+  if (gutters.length === 0) return [[startIdx, endIdx]];
+
+  // Merge adjacent gutters separated by a thin 1-3px decorative border stroke
+  const merged: Array<[number, number]> = [gutters[0]];
+  for (let i = 1; i < gutters.length; i++) {
+    const prev = merged[merged.length - 1];
+    if (gutters[i][0] - prev[1] <= Math.max(3, Math.floor(span * 0.018))) {
+      prev[1] = gutters[i][1];
+    } else {
+      merged.push(gutters[i]);
+    }
+  }
+
+  const segments: Array<[number, number]> = [];
+  let cursor = startIdx;
+  for (const [gStart, gEnd] of merged) {
+    if (gStart - cursor >= minSegmentLen) {
+      segments.push([cursor, gStart]);
+      cursor = gEnd;
+    }
+  }
+  if (endIdx - cursor >= minSegmentLen) {
+    segments.push([cursor, endIdx]);
+  }
+
+  return segments.length >= 2 ? segments : [[startIdx, endIdx]];
+}
+
+/**
+ * Automatically detects comic/storyboard panels separated by white, black, or solid-color gutters.
+ * Works for 2-panel vertical 9:16 pages, 3-panel vertical strips, 2-panel side-by-side splits,
+ * and 2x2 grids while rejecting normal single-scene photography.
+ */
+export function detectComicPanels(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): ComicDetectionResult {
+  const singleFallback: ComicDetectionResult = {
+    detected: false,
+    confidence: 0,
+    orientation: 'single',
+    panels: [{ id: 'panel-1', label: 'Кадр 1', x: 0, y: 0, w: 1, h: 1 }],
+  };
+
+  if (width < 32 || height < 32 || rgba.length < width * height * 4) {
+    return singleFallback;
+  }
+
+  // Step 1: Trim uniform outer page margins (up to 10% on each side, probing central 92% to ignore edge vignette)
+  const maxTrimX = Math.floor(width * 0.1);
+  const maxTrimY = Math.floor(height * 0.1);
+  const padY0 = Math.floor(height * 0.04);
+  const padY1 = Math.max(padY0 + 8, height - padY0);
+
+  let left = 0;
+  while (left < maxTrimX && isGutterLine(measureVerticalLine(rgba, width, left, padY0, padY1))) {
+    left++;
+  }
+  let right = width;
+  while (
+    right > width - maxTrimX &&
+    isGutterLine(measureVerticalLine(rgba, width, right - 1, padY0, padY1))
+  ) {
+    right--;
+  }
+
+  const padX0 = Math.min(right - 8, left + Math.floor((right - left) * 0.04));
+  const padX1 = Math.max(padX0 + 8, right - Math.floor((right - left) * 0.04));
+
+  let top = 0;
+  while (top < maxTrimY && isGutterLine(measureHorizontalLine(rgba, width, top, padX0, padX1))) {
+    top++;
+  }
+  let bottom = height;
+  while (
+    bottom > height - maxTrimY &&
+    isGutterLine(measureHorizontalLine(rgba, width, bottom - 1, padX0, padX1))
+  ) {
+    bottom--;
+  }
+
+  const innerW = right - left;
+  const innerH = bottom - top;
+  if (innerW < 24 || innerH < 24) return singleFallback;
+
+  // Step 2: Scan horizontal rows for interior comic gutters (inset 4% horizontally to ignore outer page shadow)
+  const rowProbeX0 = left + Math.floor(innerW * 0.04);
+  const rowProbeX1 = Math.max(rowProbeX0 + 8, right - Math.floor(innerW * 0.04));
+  const rowGutters = new Uint8Array(height);
+  for (let y = top; y < bottom; y++) {
+    if (isGutterLine(measureHorizontalLine(rgba, width, y, rowProbeX0, rowProbeX1))) {
+      rowGutters[y] = 1;
+    }
+  }
+  const minPanelH = Math.max(16, Math.floor(innerH * 0.17));
+  const minRowGutter = Math.max(2, Math.floor(innerH * 0.008));
+  const rowBands = findSegmentsFromGutterMask(rowGutters, top, bottom, minPanelH, minRowGutter);
+
+  // Step 3: For each horizontal strip, trim outer X borders & scan for vertical splits
+  const rawRects: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+  let hasVerticalSplit = false;
+
+  for (const [ry0, ry1] of rowBands) {
+    const stripH = ry1 - ry0;
+    const colProbeY0 = ry0 + Math.floor(stripH * 0.04);
+    const colProbeY1 = Math.max(colProbeY0 + 8, ry1 - Math.floor(stripH * 0.04));
+
+    // Refine local left/right borders inside this strip (handles slight panel inset differences)
+    let sx0 = left;
+    const localMaxTrimX = Math.min(left + Math.floor(innerW * 0.08), right - 16);
+    while (
+      sx0 < localMaxTrimX &&
+      isGutterLine(measureVerticalLine(rgba, width, sx0, colProbeY0, colProbeY1))
+    ) {
+      sx0++;
+    }
+    let sx1 = right;
+    const localMinRight = Math.max(right - Math.floor(innerW * 0.08), sx0 + 16);
+    while (
+      sx1 > localMinRight &&
+      isGutterLine(measureVerticalLine(rgba, width, sx1 - 1, colProbeY0, colProbeY1))
+    ) {
+      sx1--;
+    }
+
+    const colGutters = new Uint8Array(width);
+    for (let x = sx0; x < sx1; x++) {
+      if (isGutterLine(measureVerticalLine(rgba, width, x, colProbeY0, colProbeY1))) {
+        colGutters[x] = 1;
+      }
+    }
+
+    const minPanelW = Math.max(16, Math.floor((sx1 - sx0) * 0.2));
+    const minColGutter = Math.max(2, Math.floor((sx1 - sx0) * 0.01));
+    const colBands = findSegmentsFromGutterMask(colGutters, sx0, sx1, minPanelW, minColGutter);
+    if (colBands.length >= 2) hasVerticalSplit = true;
+
+    for (const [cx0, cx1] of colBands) {
+      // Ensure each panel actually contains visual artwork (not an empty solid strip)
+      const texStd = measureBoxTexture(rgba, width, cx0, ry0, cx1, ry1);
+      if (texStd >= 12) {
+        rawRects.push({ x0: cx0, y0: ry0, x1: cx1, y1: ry1 });
+      }
+    }
+  }
+
+  if (rawRects.length < 2) {
+    return singleFallback;
+  }
+
+  const capped = rawRects.slice(0, 4);
+  const panels: ComicPanelRect[] = capped.map((r, i) => {
+    const x = clamp(r.x0 / width, 0, 0.94);
+    const y = clamp(r.y0 / height, 0, 0.94);
+    const w = clamp((r.x1 - r.x0) / width, 0.06, 1 - x);
+    const h = clamp((r.y1 - r.y0) / height, 0.06, 1 - y);
+    return {
+      id: `panel-${i + 1}`,
+      label: `Кадр ${i + 1}`,
+      x: Math.round(x * 1000) / 1000,
+      y: Math.round(y * 1000) / 1000,
+      w: Math.round(w * 1000) / 1000,
+      h: Math.round(h * 1000) / 1000,
+    };
+  });
+
+  const orientation: ComicDetectionResult['orientation'] =
+    rowBands.length >= 2 && hasVerticalSplit
+      ? 'grid'
+      : rowBands.length >= 2
+        ? 'vertical'
+        : 'horizontal';
+
+  return {
+    detected: true,
+    confidence: 0.92,
+    orientation,
+    panels,
+  };
+}
+
+/**
+ * Generates clean preset panel rectangles for borderless 2-scene or 3-scene images,
+ * supporting an interactive split ratio slider (e.g. 0.50 = 50/50 split).
+ */
+export function buildPresetComicPanels(
+  layout: Exclude<ComicLayoutPreset, 'auto'>,
+  splitRatio = 0.5,
+  gutterNorm = 0.012,
+): ComicPanelRect[] {
+  const split = clamp(splitRatio, 0.25, 0.75);
+  const g = clamp(gutterNorm, 0, 0.04);
+  const halfG = g * 0.5;
+
+  if (layout === 'split-2-v') {
+    return [
+      { id: 'panel-1', label: 'Кадр 1', x: 0, y: 0, w: 1, h: Math.max(0.15, split - halfG) },
+      {
+        id: 'panel-2',
+        label: 'Кадр 2',
+        x: 0,
+        y: Math.min(0.85, split + halfG),
+        w: 1,
+        h: Math.max(0.15, 1 - (split + halfG)),
+      },
+    ];
+  }
+
+  if (layout === 'split-2-h') {
+    return [
+      { id: 'panel-1', label: 'Кадр 1', x: 0, y: 0, w: Math.max(0.15, split - halfG), h: 1 },
+      {
+        id: 'panel-2',
+        label: 'Кадр 2',
+        x: Math.min(0.85, split + halfG),
+        y: 0,
+        w: Math.max(0.15, 1 - (split + halfG)),
+        h: 1,
+      },
+    ];
+  }
+
+  // split-3-v: 3 vertical panels
+  const h = (1 - g * 2) / 3;
+  return [
+    { id: 'panel-1', label: 'Кадр 1', x: 0, y: 0, w: 1, h },
+    { id: 'panel-2', label: 'Кадр 2', x: 0, y: h + g, w: 1, h },
+    { id: 'panel-3', label: 'Кадр 3', x: 0, y: (h + g) * 2, w: 1, h: Math.max(0.1, 1 - (h + g) * 2) },
+  ];
+}
+
+function quinticEase(t: number): number {
+  const x = clamp(t, 0, 1);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+}
+
+function frameSinglePanelInWebGlUv(
+  panel: ComicPanelRect,
+  sourceAspect: number,
+  targetAspect: number,
+  holdProgress: number,
+  panDirection: 1 | -1,
+): { scaleX: number; scaleY: number; offsetX: number; offsetY: number } {
+  const [uMin, vMin, uMax, vMax] = panelRectToWebGlUv(panel);
+  const pw = Math.max(0.05, uMax - uMin);
+  const ph = Math.max(0.05, vMax - vMin);
+  const panelAspect = (pw * Math.max(0.1, sourceAspect)) / ph;
+  const inner = computeCoverCropTransform(panelAspect, targetAspect);
+
+  // Subtle Ken Burns push-in (1.0 -> 0.93) during hold while staying 100% inside panel bounds
+  const zoom = 0.99 - holdProgress * 0.06;
+  const scaleX = pw * inner.scaleX * zoom;
+  const scaleY = ph * inner.scaleY * zoom;
+
+  const slackX = Math.max(0, pw - scaleX);
+  const slackY = Math.max(0, ph - scaleY);
+
+  // Gentle storytelling pan across available slack so characters on left/right stay featured
+  const panT = panDirection > 0 ? 0.16 + holdProgress * 0.68 : 0.84 - holdProgress * 0.68;
+  const offsetX = uMin + slackX * panT;
+  const offsetY = vMin + slackY * (0.5 + (holdProgress - 0.5) * 0.35);
+
+  return {
+    scaleX,
+    scaleY,
+    offsetX: clamp(offsetX, uMin, uMax - scaleX),
+    offsetY: clamp(offsetY, vMin, vMax - scaleY),
+  };
+}
+
+/**
+ * Computes deterministic sequential "Кино-комикс" camera framing & smooth glide transitions
+ * across detected comic panels in WebGL bottom-left UV coordinates.
+ */
+export function computeComicTourCamera(params: {
+  panels: ReadonlyArray<ComicPanelRect>;
+  timeSec: number;
+  holdSec: number;
+  transitionSec?: number;
+  sourceAspect: number;
+  targetAspect: number;
+  lockedPanelIndex?: number;
+}): ComicTourCameraState {
+  const {
+    panels,
+    timeSec,
+    holdSec,
+    transitionSec = 0.85,
+    sourceAspect,
+    targetAspect,
+    lockedPanelIndex = -1,
+  } = params;
+
+  if (panels.length === 0) {
+    const base = computeCoverCropTransform(sourceAspect, targetAspect);
+    return {
+      activePanelIndex: 0,
+      cropScaleX: base.scaleX,
+      cropScaleY: base.scaleY,
+      cropOffsetX: base.offsetX,
+      cropOffsetY: base.offsetY,
+      transitionAlpha: 0,
+    };
+  }
+
+  const safeHold = clamp(holdSec, 1.5, 8);
+  const safeTrans = clamp(transitionSec, 0.3, 2.0);
+
+  // User locked a specific panel to inspect/animate solo
+  if (lockedPanelIndex >= 0 && lockedPanelIndex < panels.length) {
+    const cycle = (Math.max(0, timeSec) % (safeHold * 2)) / (safeHold * 2);
+    const wave = 0.5 - 0.5 * Math.cos(cycle * Math.PI * 2);
+    const f = frameSinglePanelInWebGlUv(
+      panels[lockedPanelIndex],
+      sourceAspect,
+      targetAspect,
+      wave,
+      lockedPanelIndex % 2 === 0 ? 1 : -1,
+    );
+    return {
+      activePanelIndex: lockedPanelIndex,
+      cropScaleX: f.scaleX,
+      cropScaleY: f.scaleY,
+      cropOffsetX: f.offsetX,
+      cropOffsetY: f.offsetY,
+      transitionAlpha: 0,
+    };
+  }
+
+  const slotSec = safeHold + safeTrans;
+  const totalSec = slotSec * panels.length;
+  const tMod = ((timeSec % totalSec) + totalSec) % totalSec;
+  const currIdx = Math.min(panels.length - 1, Math.floor(tMod / slotSec));
+  const nextIdx = (currIdx + 1) % panels.length;
+  const localT = tMod - currIdx * slotSec;
+
+  if (localT <= safeHold) {
+    const holdProgress = clamp(localT / safeHold, 0, 1);
+    const f = frameSinglePanelInWebGlUv(
+      panels[currIdx],
+      sourceAspect,
+      targetAspect,
+      holdProgress,
+      currIdx % 2 === 0 ? 1 : -1,
+    );
+    return {
+      activePanelIndex: currIdx,
+      cropScaleX: f.scaleX,
+      cropScaleY: f.scaleY,
+      cropOffsetX: f.offsetX,
+      cropOffsetY: f.offsetY,
+      transitionAlpha: 0,
+    };
+  }
+
+  const transProgress = quinticEase((localT - safeHold) / safeTrans);
+  const fromFrame = frameSinglePanelInWebGlUv(
+    panels[currIdx],
+    sourceAspect,
+    targetAspect,
+    1,
+    currIdx % 2 === 0 ? 1 : -1,
+  );
+  const toFrame = frameSinglePanelInWebGlUv(
+    panels[nextIdx],
+    sourceAspect,
+    targetAspect,
+    0,
+    nextIdx % 2 === 0 ? 1 : -1,
+  );
+
+  return {
+    activePanelIndex: transProgress < 0.5 ? currIdx : nextIdx,
+    cropScaleX: fromFrame.scaleX + (toFrame.scaleX - fromFrame.scaleX) * transProgress,
+    cropScaleY: fromFrame.scaleY + (toFrame.scaleY - fromFrame.scaleY) * transProgress,
+    cropOffsetX: fromFrame.offsetX + (toFrame.offsetX - fromFrame.offsetX) * transProgress,
+    cropOffsetY: fromFrame.offsetY + (toFrame.offsetY - fromFrame.offsetY) * transProgress,
+    transitionAlpha: transProgress,
+  };
+}
+
