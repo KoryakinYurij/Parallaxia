@@ -5,23 +5,30 @@ import path from 'node:path';
 import {
   applyDepthBrushStroke,
   applyDepthContrast,
+  applyFilmicHighlightRolloffLinear,
   buildLdiLayers,
   buildPresetComicPanels,
   computeBoundedDimensions,
   computeCameraRig,
   computeComicTourCamera,
   computeCoverCropTransform,
+  computeDepthAwareBokehTapWeight,
   computeExportDimensions,
   depthBufferToGrayscaleRgba,
   depthBufferToHeatmapRgba,
   detectComicPanels,
+  encodeDepthBufferToHalfFloat,
+  float32ToHalfBits,
   guidedFilterDepth,
+  halfBitsToFloat32,
   inpaintBackgroundPlate,
+  linearChannelToSrgb,
   normalizeAiDepthBuffer,
   panelRectToWebGlUv,
   parseAndValidateSceneManifest,
   resolveTargetAspect,
   softenDepthCliffs,
+  srgbChannelToLinear,
   synthesizeDepthBuffer,
 } from './depthPipeline';
 import {
@@ -38,6 +45,7 @@ import {
 } from './visionAnalysis';
 import {
   buildDepthOccludedFallbackEffects,
+  combineProceduralAndExternalMask,
   computeDepthCorridorWeight,
   computeDualPhaseFlowWeights,
   computeEffectMaskSignature,
@@ -59,6 +67,7 @@ import {
   evaluateTwilightStreetWalkers,
   sampleStreetCenterline,
 } from '../scenes/scripts/twilight-street-walkers';
+import { dilateBinaryMask } from './neuralToolkit';
 
 test('Dolly Zoom maintains constant frustum height at focal distance', () => {
   const baseDist = 3.2;
@@ -1510,3 +1519,128 @@ test('ISSUE-007 flagship showcase is strictly scoped to twilight-balcony-9x16 wi
     }
   }
 });
+
+test('ISSUE-007 combineProceduralAndExternalMask fails closed to zero mask when maskUrl fails to load', () => {
+  const fullWhite = new Uint8Array([255, 255, 255, 255]);
+  const partialExt = new Uint8Array([0, 255, 128, 0]);
+
+  // No maskUrl -> keeps procedural mask intact
+  assert.deepEqual(Array.from(combineProceduralAndExternalMask(fullWhite, null, false)), [255, 255, 255, 255]);
+
+  // maskUrl specified & loaded -> multiplies procedural * external cleanly
+  assert.deepEqual(Array.from(combineProceduralAndExternalMask(fullWhite, partialExt, true)), [0, 255, 128, 0]);
+
+  // maskUrl specified & failed to load (null / 404) -> MUST fail closed to all-zeros (never full-frame white!)
+  assert.deepEqual(Array.from(combineProceduralAndExternalMask(fullWhite, null, true)), [0, 0, 0, 0]);
+});
+
+test('ISSUE-008 IEEE-754 HalfFloat R16F depth encoder preserves 10+ bit precision, monotonicity, and flipY', () => {
+  const samples = [0, 0.001, 0.05, 0.1234, 0.36, 0.5, 0.6812, 0.875, 0.999, 1.0];
+  let prev = -1;
+  for (const val of samples) {
+    const bits = float32ToHalfBits(val);
+    const decoded = halfBitsToFloat32(bits);
+    assert.ok(
+      Math.abs(decoded - val) < 0.001,
+      `HalfFloat error too large for ${val}: got ${decoded}`,
+    );
+    assert.ok(decoded >= prev, `HalfFloat must preserve monotonic ordering (${decoded} < ${prev})`);
+    prev = decoded;
+  }
+
+  // Verify 2x2 flipY layout for WebGL DataTexture upload
+  const depth = new Float32Array([0.1, 0.2, 0.8, 0.9]);
+  const flipped = encodeDepthBufferToHalfFloat(depth, 2, 2, true);
+  assert.equal(flipped.length, 4);
+  assert.ok(Math.abs(halfBitsToFloat32(flipped[0]) - 0.8) < 0.002);
+  assert.ok(Math.abs(halfBitsToFloat32(flipped[1]) - 0.9) < 0.002);
+  assert.ok(Math.abs(halfBitsToFloat32(flipped[2]) - 0.1) < 0.002);
+  assert.ok(Math.abs(halfBitsToFloat32(flipped[3]) - 0.2) < 0.002);
+});
+
+test('ISSUE-008 IEC sRGB<->Linear roundtrip and C1 Filmic HDR highlight rolloff preserve graded midtones', () => {
+  for (const c of [0, 0.02, 0.04045, 0.18, 0.5, 0.78, 1.0]) {
+    const lin = srgbChannelToLinear(c);
+    const back = linearChannelToSrgb(lin);
+    assert.ok(
+      Math.abs(back - c) < 1e-5,
+      `sRGB->Linear->sRGB mismatch at ${c}: got ${back}`,
+    );
+  }
+
+  // Exact identity below Filmic knee (0.68 linear ~ 0.84 sRGB) -> zero darkening of graded plate!
+  const mid = applyFilmicHighlightRolloffLinear(0.12, 0.35, 0.64);
+  assert.ok(Math.abs(mid[0] - 0.12) < 1e-6);
+  assert.ok(Math.abs(mid[1] - 0.35) < 1e-6);
+  assert.ok(Math.abs(mid[2] - 0.64) < 1e-6);
+
+  // HDR lantern peak [2.8, 1.4, 0.4] compresses smoothly into [0..1] with warm highlight desaturation
+  const hdr = applyFilmicHighlightRolloffLinear(2.8, 1.4, 0.4);
+  for (const ch of hdr) {
+    assert.ok(ch >= 0 && ch <= 1.0, `Filmic HDR output must remain <= 1.0, got ${ch}`);
+  }
+  assert.ok(hdr[0] > 0.72 && hdr[0] < 1.0, `Bright HDR peak should compress smoothly, got ${hdr[0]}`);
+  assert.ok(linearChannelToSrgb(hdr[0]) > 0.86, 'Compressed HDR peak should encode to bright sRGB highlight');
+  assert.ok(hdr[2] > 0.2, 'Strong HDR peak should desaturate gently toward incandescent white');
+  assert.ok(hdr[0] >= hdr[1] && hdr[1] >= hdr[2], 'Filmic rolloff must preserve hue ordering');
+});
+
+test('ISSUE-008 Depth-Aware Gather Bokeh prevents sharp foreground bleed and background leak', () => {
+  // Background pixel (z=0.12, coc=0.6) sampling in-focus foreground subject (z=0.78, coc=0.01) -> MUST be 0!
+  const sharpFgOntoBg = computeDepthAwareBokehTapWeight(0.12, 0.6, 0.78, 0.01);
+  assert.equal(
+    sharpFgOntoBg,
+    0,
+    `In-focus foreground must not bleed onto blurry background, got weight=${sharpFgOntoBg}`,
+  );
+
+  // In-focus foreground pixel (z=0.78, coc=0.01) sampling blurry background (z=0.12, coc=0.6) -> MUST be 0!
+  const bgOntoSharpFg = computeDepthAwareBokehTapWeight(0.78, 0.01, 0.12, 0.6);
+  assert.equal(
+    bgOntoSharpFg,
+    0,
+    `Blurry background must not bleed onto in-focus foreground, got weight=${bgOntoSharpFg}`,
+  );
+
+  // Same-plane background tap -> full weight = 1.0
+  const samePlane = computeDepthAwareBokehTapWeight(0.14, 0.55, 0.15, 0.54);
+  assert.equal(samePlane, 1.0);
+
+  // Out-of-focus foreground (z=0.92, coc=0.5) over background (z=0.12, coc=0.5) -> naturally bleeds softly
+  const blurryFgOverBg = computeDepthAwareBokehTapWeight(0.12, 0.5, 0.92, 0.5);
+  assert.ok(blurryFgOverBg > 0.7, `Blurry foreground should softly overlap background, got ${blurryFgOverBg}`);
+});
+
+test('ISSUE-008 normalMapUrl manifest support, point-light shadow/specular param3 packing, and LaMa mask dilation', () => {
+  const balconyRaw = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'src/scenes/00-vertical-twilight-balcony.json'), 'utf8'),
+  );
+  const parsed = parseAndValidateSceneManifest(balconyRaw);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.manifest.cleanPlateUrl, '/src/assets/images/twilight_balcony_cleanplate_lama.png');
+    assert.equal(parsed.manifest.normalMapUrl, '/src/assets/images/twilight_balcony_normals.png');
+    assert.ok(fs.existsSync(path.resolve(process.cwd(), parsed.manifest.cleanPlateUrl.replace(/^\//, ''))));
+    assert.ok(fs.existsSync(path.resolve(process.cwd(), parsed.manifest.normalMapUrl.replace(/^\//, ''))));
+
+    const packed = packShaderEffectUniforms(parsed.manifest.effects ?? []);
+    const lanternIdx = packed.shaderLayers.findIndex((fx) => fx.id === 'balcony-lantern-glow');
+    assert.ok(lanternIdx >= 0, 'Expected balcony-lantern-glow in packed shader layers');
+    const p3 = packed.param3[lanternIdx];
+    assert.ok(Math.abs(p3[0] - 0.52) < 1e-5, `Expected shadowStrength=0.52 in param3.x, got ${p3[0]}`);
+    assert.ok(Math.abs(p3[1] - 0.055) < 1e-5, `Expected shadowSoftness=0.055 in param3.y, got ${p3[1]}`);
+    assert.ok(Math.abs(p3[2] - 0.34) < 1e-5, `Expected specularStrength=0.34 in param3.z, got ${p3[2]}`);
+  }
+
+  // dilateBinaryMask expands single center pixel by exact Chebyshev radius
+  const mask = new Uint8Array(9 * 9);
+  mask[4 * 9 + 4] = 255;
+  const dilated = dilateBinaryMask(mask, 9, 9, 2);
+  let count = 0;
+  for (const v of dilated) if (v > 127) count++;
+  assert.equal(count, 25, 'Radius-2 box dilation of 1 pixel must produce 5x5 = 25 pixels');
+  assert.equal(dilated[0], 0);
+  assert.equal(dilated[2 * 9 + 2], 255);
+});
+
+

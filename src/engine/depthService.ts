@@ -22,10 +22,12 @@ export interface DepthEstimateResponse {
   panelCount: number;
 }
 
-const MODEL_ID = 'onnx-community/depth-anything-v2-small';
-const MODEL_LABEL = 'Depth Anything V2 Small (ONNX q8)';
-const MAX_INFERENCE_EDGE = 640;
-const MAX_PANEL_EDGE = 518;
+const PRIMARY_MODEL_ID = 'onnx-community/depth-anything-v2-base';
+const PRIMARY_MODEL_LABEL = 'Depth Anything V2 Base (ONNX q8)';
+const FALLBACK_MODEL_ID = 'onnx-community/depth-anything-v2-small';
+const FALLBACK_MODEL_LABEL = 'Depth Anything V2 Small (ONNX q8 fallback)';
+const MAX_INFERENCE_EDGE = 768;
+const MAX_PANEL_EDGE = 640;
 
 type DepthPipelineFn = (input: RawImage) => Promise<{
   predicted_depth?: { data: Float32Array | number[]; dims: number[] };
@@ -34,12 +36,13 @@ type DepthPipelineFn = (input: RawImage) => Promise<{
 
 let estimatorPromise: Promise<DepthPipelineFn> | null = null;
 let modelStatus: DepthModelStatus = 'idle';
+let activeModelLabel = PRIMARY_MODEL_LABEL;
 let lastError: string | null = null;
 
 export function getDepthModelStatus() {
   return {
     status: modelStatus,
-    model: MODEL_LABEL,
+    model: activeModelLabel,
     error: lastError,
   };
 }
@@ -53,16 +56,28 @@ async function getDepthEstimator(): Promise<DepthPipelineFn> {
 
   estimatorPromise = (async () => {
     try {
-      const pipe = await pipeline('depth-estimation', MODEL_ID, {
+      const pipe = await pipeline('depth-estimation', PRIMARY_MODEL_ID, {
         dtype: 'q8',
       });
+      activeModelLabel = PRIMARY_MODEL_LABEL;
       modelStatus = 'ready';
       return pipe as unknown as DepthPipelineFn;
-    } catch (err) {
-      modelStatus = 'error';
-      lastError = err instanceof Error ? err.message : 'Не удалось загрузить ONNX модель глубины';
-      estimatorPromise = null;
-      throw err;
+    } catch (primaryErr) {
+      try {
+        const pipe = await pipeline('depth-estimation', FALLBACK_MODEL_ID, {
+          dtype: 'q8',
+        });
+        activeModelLabel = FALLBACK_MODEL_LABEL;
+        modelStatus = 'ready';
+        return pipe as unknown as DepthPipelineFn;
+      } catch (fallbackErr) {
+        modelStatus = 'error';
+        const pMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        const fMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+        lastError = `Depth Anything V2 Base (${pMsg}) и Small fallback (${fMsg}) не загрузились`;
+        estimatorPromise = null;
+        throw new Error(lastError);
+      }
     }
   })();
 
@@ -279,7 +294,7 @@ export async function estimateDepthBuffer(
       width: outDims.width,
       height: outDims.height,
       durationMs: Date.now() - started,
-      model: MODEL_LABEL,
+      model: activeModelLabel,
       panelCount: validPanels.length,
     };
   }
@@ -315,7 +330,7 @@ export async function estimateDepthBuffer(
     width: inferred.width,
     height: inferred.height,
     durationMs: Date.now() - started,
-    model: MODEL_LABEL,
+    model: activeModelLabel,
     panelCount: 1,
   };
 }

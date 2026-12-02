@@ -5,6 +5,46 @@
 
 ---
 
+## [2026-12-01] SOTA 2.5D VFX Compositing (Items 1–4) & Local CPU ONNX Model Upgrade (`ISSUE-008`)
+
+- **Trigger / Goal:** Implement 4 SOTA upgrades (1. Local LaMa neural clean-plate inpainting, 2. Linear HDR compositing + C1 Filmic highlight rolloff + 16-bit `R16F` depth buffer, 3. MoGe-2 neural surface normals + screen-space shadow raymarching + Blinn-Phong specular on `point-light`, 4. 12-tap Golden-Angle Spiral Depth-Aware Gather Bokeh with foreground-bleed guard) while auditing sandbox hardware and upgrading local CPU ONNX models (deferring item 5 3DGS/Mesh for separate discussion).
+- **Hardware Probe:** 4 CPU cores (x86_64 AVX2/FMA), 12 GiB RAM, no GPU, 194 GiB disk free -> ideal for local quantized/fp16 ONNX models via `onnxruntime-node` + `@huggingface/transformers`.
+- **Changes Made:**
+  - **Local ONNX Toolkit (`src/engine/neuralToolkit.ts`, `depthService.ts`, `visionService.ts`, `server.ts`, `scripts/`):**
+    - Upgraded primary depth estimator to **`onnx-community/depth-anything-v2-base` (`q8`, 768px edge, auto-fallback `small`)**.
+    - Added **`src/engine/neuralToolkit.ts`**: **LaMa** (`opencv/inpainting_lama` 512px FFC ONNX, ~13–18s CPU, composited seamlessly onto untouched HD background) and **MoGe-2 ViT-S** surface normals (`Ruicheng/moge-2-vits-normal-onnx`, ~5.6–10s CPU, OpenCV -> OpenGL `+X/+Y/+Z` normal map).
+    - Added optional Pro **`onnx-community/BiRefNet_lite-ONNX`** (`fp16`) subject matting in `visionService.ts` & `scripts/extract-mask.ts --engine birefnet`.
+    - Exposed `POST /api/inpaint-plate` and `POST /api/estimate-normals` (`allowFilePath: false` enforced) in `server.ts`, plus CLI scripts `npm run inpaint-plate` (`scripts/inpaint-plate.ts`) and `npm run estimate-normals` (`scripts/estimate-normals.ts`).
+  - **Linear HDR, 16-Bit `R16F` Depth, Neural Normals/Shadows & Gather Bokeh:**
+    - Added pure helpers in **`src/engine/depthPipeline.ts`**: `float32ToHalfBits`, `halfBitsToFloat32`, `encodeDepthBufferToHalfFloat`, `srgbChannelToLinear`, `linearChannelToSrgb`, `applyFilmicHighlightRolloffLinear`, `computeDepthAwareBokehTapWeight`, plus `normalMapUrl` manifest validation.
+    - Upgraded **`src/engine/effects/glslModules.ts`** & **`src/engine/shaders.ts`**: full Linear HDR pipeline (`srgbToLinear` -> linear VFX -> C1 Filmic knee `0.68` -> `linearToSrgb`), hybrid `uNormalMap` + 16-bit Sobel normal lighting, Blinn-Phong specular, 14-step depth-aware screen-space shadow raymarching (`uFxParam3`), `?overlay=normals` diagnostic mode (`uOverlayMode = 5`), and 12-tap Golden-Angle Spiral Depth-Aware Gather Bokeh with linear highlight bloom.
+    - Wired 16-bit `R16F` `THREE.DataTexture` (`RedFormat`/`HalfFloatType`), `THREE.NoColorSpace` raw sRGB uploads (`renderer.toneMapping = THREE.NoToneMapping`), `uNormalMap` lifecycle, and `uFxParam3` into **`src/components/ParallaxViewport.tsx`**, **`src/engine/imageProcessor.ts`** (`MAX_PROC_DIM = 480`, fixed `buildHighResBackgroundPlate` to preserve supplied HD Clean Plates without overwriting midground occluders), **`src/App.tsx`**, and **`src/components/BottomDock.tsx`** (`Нейро-фон (LaMa)`, `AI Нормали`, `Нормали`).
+  - **Flagship Assets (`00-vertical-twilight-balcony.json`):** Generated **`twilight_balcony_cleanplate_lama.png`** (`--fg-cut 0.34`, girl/balcony cleanly removed into twilight valley) and **`twilight_balcony_normals.png`** (verified OpenGL `+X/+Y/+Z` normal axes), plus `shadowStrength: 0.52`, `shadowSoftness: 0.055`, `specularStrength: 0.34` on `balcony-lantern-glow`.
+- **Rejected Approaches / Bugs Caught During Visual Check:**
+  - Initial `--fg-cut 0.68` left the girl (`z ≈ 0.48–0.58`) unmasked in LaMa; lowering to `--fg-cut 0.34` cleanly removed all foreground & midground balcony occluders.
+  - Playwright Exploded 3D check (`verify_sota_ldi.png`) caught `buildHighResBackgroundPlate` pasting original `sourceCanvas` midground pixels back over `cleanPlateCanvas` where `depth < foregroundCut`; fixed to return `cleanPlateCanvas` directly when `algorithm !== 'none'`, eliminating the double-girl ghost (`verify_sota_ldi_fixed.png`).
+- **Verification (Post-Final-Edit):**
+  - `npx --yes tsx --test src/engine/depthPipeline.test.ts` -> **42/42 passed**.
+  - `npm run lint` (`tsc --noEmit`) & `npm run build` (`vite build`) -> **passed (0 errors)**.
+  - Live HTTP API smoke (`GET /api/vision-status`, `POST /api/estimate-normals`, `POST /api/inpaint-plate`, security `400` on `/etc/passwd`) -> **all passed**.
+  - Playwright live captures (`1280×860`, after dev server restart): `verify_sota_after_fixed.png`, `verify_sota_before.png`, `verify_sota_normals.png`, `verify_sota_ldi_fixed.png` -> **0 console errors, 0 warnings, `data-has-normals="1"`**.
+
+---
+
+## [2026-11-28] Fix Balcony Sway Leak: Restore Lantern SlimSAM Mask & Fail-Closed `maskUrl` Loading (`ISSUE-007`)
+
+- **Trigger / Goal:** User reported that on `twilight-balcony-9x16`, the whole balcony swayed along with the hanging lantern.
+- **Root Cause:** `src/assets/images/twilight_balcony_mask_lantern.png` was absent from disk after container restart, and `buildSingleLayerMask` in `src/engine/effects/maskAtlas.ts` failed **open** (`if (!ext) return procedural;` -> 100% all-white mask when no `rect`/`polygon` was present), while `ParallaxViewport.tsx` also bound all-white `identityMaskTex` before async mask atlases loaded—causing `GLSL_FX_PUPPET_SWAY` to swing the entire balcony within `depthRange [0.24, 0.56]`.
+- **Changes Made:**
+  - Regenerated `src/assets/images/twilight_balcony_mask_lantern.png` via local ONNX `extract-mask --mode sam` (`IoU=0.9302`, strict lantern+tassel bbox `[0.108, 0.207, 0.203, 0.377]`, 0% balcony/pillar/bracket).
+  - Added fail-closed `combineProceduralAndExternalMask` in `src/engine/effects/schema.ts` and wired it + `createEmptyMaskTexture()` in `src/engine/effects/maskAtlas.ts` and `src/components/ParallaxViewport.tsx` (both initial mount and async atlas rebuilds fail closed to zero mask).
+  - Added a tight safety `rect` (`[0.09, 0.205, 0.135, 0.195]`) alongside `maskUrl` on `lantern-sway` in `src/scenes/00-vertical-twilight-balcony.json` and a unit test in `src/engine/depthPipeline.test.ts` (`38/38` tests).
+- **Verification (Post-Final-Edit):**
+  - `npx --yes tsx --test src/engine/depthPipeline.test.ts` (`38/38` pass), `npm run lint` (`0` errors), `npm run build` (clean).
+  - Playwright pixel-diff isolation (`lantern-sway` ON vs OFF at `t=0.6` and `t=2.4` after dev server restart): `changedBboxNorm = [0.096, 0.215, 0.192, 0.326]`, **`outsideLanternPx = 0`** across the entire 9:16 portrait, `0` console errors.
+
+---
+
 ## [2026-11-26] Extensible Story-Life VFX: `custom-canvas` Actors & `puppet-sway` Anchored Motion (`ISSUE-007`)
 
 - **Trigger / Goal:** Add two zero-dependency engine extension slots (`custom-canvas` Z-occluded scripted Canvas2D layers and `puppet-sway` anchored pendulum/bend/breathe GLSL deformation) so bespoke story-life animations can be authored cleanly per scene, showcased **strictly on `src/scenes/00-vertical-twilight-balcony.json` (`twilight-balcony-9x16`) only** without modifying the other 5 scene manifests.

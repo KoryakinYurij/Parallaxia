@@ -20,8 +20,11 @@ import {
   generateInitialDepth,
   loadCleanPlateCanvas,
   loadExternalDepthBuffer,
+  loadNormalMapCanvas,
   prepareImageAssets,
   requestAiDepthEstimation,
+  requestLaMaInpaint,
+  requestNormalMapEstimation,
   type ComputedLdiAssets,
   type LoadedImageAssets,
 } from './engine/imageProcessor';
@@ -102,6 +105,7 @@ function parseInitialUrlOverrides(scenes: StudioScenePreset[]) {
     overlayParam === 'grayscale' ||
     overlayParam === 'split' ||
     overlayParam === 'masks' ||
+    overlayParam === 'normals' ||
     overlayParam === 'final'
       ? overlayParam
       : tab === 'depth'
@@ -242,6 +246,11 @@ export default function App() {
 
   const [customCleanPlateUrl, setCustomCleanPlateUrl] = useState<string | null>(null);
   const [cleanPlateCanvas, setCleanPlateCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [customNormalMapUrl, setCustomNormalMapUrl] = useState<string | null>(null);
+  const [normalMapCanvas, setNormalMapCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [lamaBusy, setLamaBusy] = useState(false);
+  const [lamaNote, setLamaNote] = useState<string | null>(null);
+  const [normalsBusy, setNormalsBusy] = useState(false);
 
   const [imageAssets, setImageAssets] = useState<LoadedImageAssets | null>(null);
   const [ldiAssets, setLdiAssets] = useState<ComputedLdiAssets | null>(null);
@@ -261,6 +270,7 @@ export default function App() {
   const activeBlueprint = customBlueprint ?? activePreset.blueprint;
   const effectiveDepthMapUrl = customDepthMapUrl ?? activePreset.depthMapUrl ?? null;
   const effectiveCleanPlateUrl = customCleanPlateUrl ?? activePreset.cleanPlateUrl ?? null;
+  const effectiveNormalMapUrl = customNormalMapUrl ?? activePreset.normalMapUrl ?? null;
 
   // Build current live manifest snapshot for the Recipe JSON modal
   const liveManifest = useMemo<StudioScenePreset>(
@@ -272,6 +282,7 @@ export default function App() {
       imageUrl: customImageUrl ? '(uploaded-data-url)' : activePreset.imageUrl,
       ...(activePreset.depthMapUrl ? { depthMapUrl: activePreset.depthMapUrl } : {}),
       ...(activePreset.cleanPlateUrl ? { cleanPlateUrl: activePreset.cleanPlateUrl } : {}),
+      ...(activePreset.normalMapUrl ? { normalMapUrl: activePreset.normalMapUrl } : {}),
       ...(state.comicPanels.length >= 2 ? { comicPanels: state.comicPanels } : {}),
       ...(state.comicMode !== 'off' ? { defaultComicMode: state.comicMode } : {}),
       aspectRatio: imageAssets?.aspectRatio ?? activePreset.aspectRatio,
@@ -386,6 +397,25 @@ export default function App() {
       cancelled = true;
     };
   }, [imageAssets, effectiveCleanPlateUrl]);
+
+  // Load optional MoGe-2 neural surface normal map whenever active normalMapUrl changes
+  useEffect(() => {
+    if (!imageAssets || !effectiveNormalMapUrl) {
+      setNormalMapCanvas(null);
+      return;
+    }
+    let cancelled = false;
+    loadNormalMapCanvas(effectiveNormalMapUrl)
+      .then((canvas) => {
+        if (!cancelled) setNormalMapCanvas(canvas);
+      })
+      .catch(() => {
+        if (!cancelled) setNormalMapCanvas(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageAssets, effectiveNormalMapUrl]);
 
   // Recompute LDI 3-layer separation + disocclusion inpainting (or Clean Plate composite)
   useEffect(() => {
@@ -531,7 +561,7 @@ export default function App() {
       setAiDepthNote(
         isMultiPanel
           ? `Локальный расчёт независимой AI-глубины для ${panels!.length} кадров...`
-          : 'Локальный расчёт глубины (Depth Anything V2 Small)...',
+          : 'Локальный расчёт глубины (Depth Anything V2 Base)...',
       );
       try {
         const result = await requestAiDepthEstimation(imageInput, controller.signal, panels);
@@ -566,6 +596,51 @@ export default function App() {
       state.comicMode !== 'off' && state.comicPanels.length >= 2 ? state.comicPanels : undefined;
     void triggerAiDepthForImage(activeImageUrl, panels);
   }, [activeImageUrl, state.comicMode, state.comicPanels, triggerAiDepthForImage]);
+
+  const handleRunLaMaInpaint = useCallback(async () => {
+    setLamaBusy(true);
+    setSceneError(null);
+    setLamaNote('Нейро-восстановление чистого фона (LaMa ONNX)...');
+    try {
+      const cut = Math.min(state.foregroundCut, Math.max(0.34, state.midgroundCut));
+      const res = await requestLaMaInpaint({
+        image: activeImageUrl,
+        depthMap: effectiveDepthMapUrl ?? undefined,
+        foregroundCut: cut,
+        dilationPx: 9,
+      });
+      setCustomCleanPlateUrl(res.cleanPlateDataUrl);
+      setState((prev) => ({ ...prev, inpaintMode: 'multipass' }));
+      const sec = (res.durationMs / 1000).toFixed(1);
+      const pct = Math.round(res.maskCoverage * 100);
+      setLamaNote(`LaMa Clean Plate готов за ${sec} с · маска ${pct}%.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось выполнить нейро-инпейнтинг LaMa';
+      setSceneError(msg);
+      setLamaNote(null);
+    } finally {
+      setLamaBusy(false);
+    }
+  }, [activeImageUrl, effectiveDepthMapUrl, state.foregroundCut, state.midgroundCut]);
+
+  const handleRunAiNormals = useCallback(async () => {
+    setNormalsBusy(true);
+    setSceneError(null);
+    setAiDepthNote('Расчёт карты нормалей поверхности (MoGe-2 ONNX)...');
+    try {
+      const res = await requestNormalMapEstimation(activeImageUrl);
+      setCustomNormalMapUrl(res.normalDataUrl);
+      setState((prev) => ({ ...prev, depthOverlay: 'normals' }));
+      const sec = (res.durationMs / 1000).toFixed(1);
+      setAiDepthNote(`AI-нормали MoGe-2 готовы за ${sec} с (${res.width}×${res.height}).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось рассчитать AI-нормали';
+      setSceneError(msg);
+      setAiDepthNote(null);
+    } finally {
+      setNormalsBusy(false);
+    }
+  }, [activeImageUrl]);
 
   const handleSelectComicMode = useCallback(
     (mode: ComicPlaybackMode) => {
@@ -703,6 +778,9 @@ export default function App() {
     aiAbortRef.current?.abort();
     setAiDepthBusy(false);
     setAiDepthNote(null);
+    setLamaBusy(false);
+    setLamaNote(null);
+    setNormalsBusy(false);
     setComicNote(null);
     setCustomImageUrl(null);
     setCustomTitle(null);
@@ -710,6 +788,7 @@ export default function App() {
     setCustomBlueprint(null);
     setCustomDepthMapUrl(null);
     setCustomCleanPlateUrl(null);
+    setCustomNormalMapUrl(null);
     setDepthSource(preset.depthMapUrl ? 'ai-onnx' : 'blueprint');
     setInvertExternalDepth(false);
     setSnapExternalDepth(true);
@@ -767,6 +846,8 @@ export default function App() {
           });
           setCustomDepthMapUrl(null);
           setCustomCleanPlateUrl(null);
+          setCustomNormalMapUrl(null);
+          setLamaNote(null);
           setDepthSource('blueprint');
           setState((prev) => ({
             ...prev,
@@ -847,6 +928,7 @@ export default function App() {
         setCustomDepthMapUrl(m.depthMapUrl ?? null);
         setDepthSource(m.depthMapUrl ? 'external-png' : 'blueprint');
         if (m.cleanPlateUrl) setCustomCleanPlateUrl(m.cleanPlateUrl);
+        if (m.normalMapUrl) setCustomNormalMapUrl(m.normalMapUrl);
         setState((prev) => ({
           ...prev,
           motionPreset: m.defaultMotion,
@@ -955,6 +1037,7 @@ export default function App() {
           dockCollapsed={dockCollapsed}
           imageAssets={imageAssets}
           ldiAssets={ldiAssets}
+          normalMapCanvas={normalMapCanvas}
           fallbackImageUrl={activeImageUrl}
           onBrushPaint={handleBrushPaint}
         />
@@ -968,13 +1051,15 @@ export default function App() {
           </div>
         )}
 
-        {/* Clean non-blocking AI Depth progress notice */}
-        {aiDepthBusy && !loadingScene && (
+        {/* Clean non-blocking local ONNX AI progress notice */}
+        {(aiDepthBusy || lamaBusy || normalsBusy) && !loadingScene && (
           <div
             role="status"
             className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-[#E59838]/35 bg-[#161922] px-4 py-2 text-xs text-[#F4B867]"
           >
-            {aiDepthNote || 'Расчёт карты глубины Depth Anything V2 (локально)...'}
+            {lamaBusy
+              ? lamaNote || 'Нейро-восстановление фона LaMa (локально)...'
+              : aiDepthNote || 'Расчёт AI-карты локально (ONNX)...'}
           </div>
         )}
 
@@ -1005,11 +1090,15 @@ export default function App() {
           depthSource={depthSource}
           aiDepthBusy={aiDepthBusy}
           aiDepthNote={aiDepthNote}
+          lamaBusy={lamaBusy}
+          lamaNote={lamaNote}
+          normalsBusy={normalsBusy}
           comicNote={comicNote}
           ldiAssets={ldiAssets}
           collapsed={dockCollapsed}
           hasExternalDepth={Boolean(effectiveDepthMapUrl)}
           hasCleanPlate={Boolean(effectiveCleanPlateUrl)}
+          hasNormalMap={Boolean(effectiveNormalMapUrl)}
           timelineSec={timelineSec}
           hasModifiedEffects={
             state.effectsBypass ||
@@ -1023,6 +1112,8 @@ export default function App() {
           onResetEffects={handleResetEffects}
           onSelectScene={handleSelectScene}
           onRunAiDepth={handleRunAiDepth}
+          onRunLaMaInpaint={handleRunLaMaInpaint}
+          onRunAiNormals={handleRunAiNormals}
           onSelectComicMode={handleSelectComicMode}
           onSelectComicLayout={handleSelectComicLayout}
           onChangeComicSplitRatio={handleChangeComicSplitRatio}
@@ -1030,7 +1121,10 @@ export default function App() {
           onUploadImage={handleUploadImage}
           onUploadDepthMap={handleUploadDepthMap}
           onUploadCleanPlate={handleUploadCleanPlate}
-          onClearCleanPlate={() => setCustomCleanPlateUrl(null)}
+          onClearCleanPlate={() => {
+            setCustomCleanPlateUrl(null);
+            setLamaNote(null);
+          }}
           onOpenRecipe={() => setRecipeOpen(true)}
           onOpenTechniques={() => setTechniquesOpen(true)}
           onResetDepth={handleResetDepth}

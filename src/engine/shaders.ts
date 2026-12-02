@@ -120,31 +120,64 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
     return vec4(safeHit, hitDepth, disocclusion);
   }
 
+  // 12-tap Golden-Angle Spiral Depth-Aware Gather Bokeh in Scene-Referred Linear HDR Space
+  // Prevents sharp foreground silhouettes from bleeding onto blurry backgrounds & blooms bright specular highlights
   vec3 sampleOptics(sampler2D tex, vec2 uv, float depthVal, vec4 bounds) {
-    float coc = abs(depthVal - uConvergence) * uDofAmount;
-    vec2 chromaVec = (uv - 0.5) * (uChromatic * 0.007 * (0.35 + coc * 1.3));
+    float signedCoc = (depthVal - uConvergence) * uDofAmount;
+    float centerCoc = abs(signedCoc);
+    vec2 chromaVec = (uv - 0.5) * (uChromatic * 0.007 * (0.35 + centerCoc * 1.3));
 
-    if (coc < 0.025) {
+    if (centerCoc < 0.022) {
       float r = texture2D(tex, clampToRect(uv + chromaVec, bounds)).r;
       float g = texture2D(tex, clampToRect(uv, bounds)).g;
       float b = texture2D(tex, clampToRect(uv - chromaVec, bounds)).b;
-      return vec3(r, g, b);
+      return srgbToLinear(vec3(r, g, b));
     }
 
-    // 8-tap Poisson disk bokeh blur weighted by Circle of Confusion
-    float radius = coc * 5.0;
+    float radius = clamp(centerCoc * 6.5, 0.0, 13.5);
     vec2 px = uTexelSize * radius;
-    vec3 acc = vec3(0.0);
-    acc += texture2D(tex, clampToRect(uv + chromaVec, bounds)).rgb * 0.20;
-    acc += texture2D(tex, clampToRect(uv + vec2( 0.86,  0.50) * px, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2(-0.86,  0.50) * px, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2( 0.86, -0.50) * px, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2(-0.86, -0.50) * px, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2( 0.00,  1.00) * px, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2( 0.00, -1.00) * px, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2( 1.00,  0.00) * px - chromaVec, bounds)).rgb * 0.10;
-    acc += texture2D(tex, clampToRect(uv + vec2(-1.00,  0.00) * px - chromaVec, bounds)).rgb * 0.10;
-    return acc;
+
+    vec3 centerLin = srgbToLinear(vec3(
+      texture2D(tex, clampToRect(uv + chromaVec, bounds)).r,
+      texture2D(tex, clampToRect(uv, bounds)).g,
+      texture2D(tex, clampToRect(uv - chromaVec, bounds)).b
+    ));
+    vec3 acc = centerLin * 1.15;
+    float wSum = 1.15;
+
+    // 2-ring optical aperture kernel (inner 4 + outer 8 golden-angle distributed taps)
+    for (int k = 0; k < 12; k++) {
+      float fk = float(k);
+      float ang = fk * 2.39996323; // Golden angle (~137.5 deg)
+      float ring = sqrt((fk + 0.5) / 12.0);
+      vec2 tapOff = vec2(cos(ang), sin(ang)) * ring;
+      vec2 tapUv = clampToRect(uv + tapOff * px - chromaVec * (ring * 0.35), bounds);
+
+      float tapDepth = texture2D(uDepthMap, tapUv).r;
+      float tapCoc = abs(tapDepth - uConvergence) * uDofAmount;
+
+      // McGuire / Jimenez Foreground-Bleed Guard:
+      // - Closer neighbor contributes ONLY if it is itself defocused (sharp FG never smears onto blurry BG)
+      // - Farther neighbor is gated by centerCoc (blurry BG never bleeds onto sharp FG)
+      float depthDiff = tapDepth - depthVal;
+      float wDepth = 1.0;
+      if (depthDiff > 0.035) {
+        wDepth = smoothstep(0.015, 0.09, tapCoc);
+      } else if (depthDiff < -0.035) {
+        wDepth = smoothstep(0.015, 0.08, centerCoc);
+      }
+
+      if (wDepth > 0.004) {
+        vec3 tapLin = srgbToLinear(texture2D(tex, tapUv).rgb);
+        // Optical aperture highlight bloom in Linear HDR space (lamps & glints form soft bokeh discs)
+        float tapLuma = dot(tapLin, vec3(0.2126, 0.7152, 0.0722));
+        float bokehBoost = 1.0 + smoothstep(0.50, 1.25, tapLuma) * clamp(centerCoc * 1.45, 0.0, 1.35);
+        float w = wDepth * bokehBoost;
+        acc += tapLin * w;
+        wSum += w;
+      }
+    }
+    return acc / max(0.0001, wSum);
   }
 
   ${GLSL_FX_PUPPET_SWAY}
@@ -199,7 +232,7 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
       return;
     }
 
-    if (uOverlayMode >= 3.5) {
+    if (uOverlayMode >= 3.5 && uOverlayMode < 4.5) {
       // Diagnostic Mask & Depth-Slice Inspection Mode (?overlay=masks):
       // Dims source photo and tints FG/MID/BG depth corridors with crisp iso-depth contour lines
       vec3 baseImg = texture2D(uColorMap, scaledUv).rgb;
@@ -229,10 +262,17 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
       return;
     }
 
+    if (uOverlayMode >= 4.5) {
+      // Diagnostic Surface Normals Inspection Mode (?overlay=normals):
+      vec3 n = sampleSurfaceNormal(scaledUv, activeBounds, 1.25);
+      gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
+      return;
+    }
+
     vec3 finalCol;
     if (onStaticGutter) {
       // Comic gutter: zero parallax, zero VFX bleed (ADR-0004)
-      finalCol = texture2D(uColorMap, clampToRect(croppedUv, fullBounds)).rgb;
+      finalCol = srgbToLinear(texture2D(uColorMap, clampToRect(croppedUv, fullBounds)).rgb);
     } else {
       // 1. Physically restrained cinema parallax scale proportional to active frame/panel span
       vec2 shift = activeParallax * (uDepthScale * 0.095) * min(uCropScale, panelScale);
@@ -290,20 +330,23 @@ export const POM_FRAGMENT_SHADER = /* glsl */ `
       }
     }
 
-    // Subtle cinema vignette
+    // Subtle cinema vignette in linear space
     float dist = length((vUv - 0.5) * vec2(1.15, 1.0));
     float vig = 1.0 - smoothstep(0.42, 0.98, dist) * (uVignette * 0.52);
     finalCol *= vig;
 
+    // Scene-Referred Linear HDR -> Filmic Highlight Rolloff -> Display sRGB
+    vec3 displayCol = linearToSrgb(applyFilmicHighlightRolloff(finalCol));
+
     if (uOverlayMode >= 2.5 && uOverlayMode < 3.5) {
       if (vUv.x < uSplitX) {
-        finalCol = mix(texture2D(uColorMap, scaledUv).rgb, depthToHeatmap(rawDepth), 0.72);
+        displayCol = mix(texture2D(uColorMap, scaledUv).rgb, depthToHeatmap(rawDepth), 0.72);
       }
       float line = 1.0 - smoothstep(0.0, 0.003, abs(vUv.x - uSplitX));
-      finalCol = mix(finalCol, vec3(0.90, 0.60, 0.22), line);
+      displayCol = mix(displayCol, vec3(0.90, 0.60, 0.22), line);
     }
 
-    gl_FragColor = vec4(finalCol, 1.0);
+    gl_FragColor = vec4(displayCol, 1.0);
   }
 `;
 
@@ -337,6 +380,16 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
     return clamp(uv, vec2(0.001), vec2(0.999));
   }
 
+  vec3 ldiSrgbToLinear(vec3 c) {
+    vec3 safe = max(c, vec3(0.0));
+    return mix(safe / 12.92, pow((safe + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), safe));
+  }
+
+  vec3 ldiLinearToSrgb(vec3 c) {
+    vec3 safe = clamp(c, 0.0, 1.0);
+    return mix(safe * 12.92, 1.055 * pow(safe, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), safe));
+  }
+
   void main() {
     vec2 sampleUv = clampSafeUv(vUv * uCropScale + uCropOffset);
     vec4 baseSample = texture2D(uLayerMap, sampleUv);
@@ -359,21 +412,30 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
     vec2 chroma = (vUv - 0.5) * (uChromatic * 0.007 * (0.35 + coc)) * uCropScale;
 
     vec3 col;
-    if (coc < 0.03) {
+    if (coc < 0.025) {
       float r = texture2D(uLayerMap, clampSafeUv(sampleUv + chroma)).r;
       float g = baseSample.g;
       float b = texture2D(uLayerMap, clampSafeUv(sampleUv - chroma)).b;
-      col = vec3(r, g, b);
+      col = ldiSrgbToLinear(vec3(r, g, b));
     } else {
-      vec2 px = uTexelSize * (coc * 4.5);
-      vec4 acc = baseSample * 0.28;
-      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.86,  0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2(-0.86,  0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.86, -0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2(-0.86, -0.50) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.00,  1.00) * px)) * 0.12;
-      acc += texture2D(uLayerMap, clampSafeUv(sampleUv + vec2( 0.00, -1.00) * px)) * 0.12;
-      col = acc.rgb / max(0.001, acc.a);
+      vec2 px = uTexelSize * (coc * 5.2);
+      vec3 cLin = ldiSrgbToLinear(baseSample.rgb);
+      vec3 accRgb = cLin * (baseSample.a * 1.15);
+      float accW = baseSample.a * 1.15;
+      for (int k = 0; k < 8; k++) {
+        float fk = float(k);
+        float ang = fk * 2.39996323;
+        float ring = sqrt((fk + 0.5) / 8.0);
+        vec4 tap = texture2D(uLayerMap, clampSafeUv(sampleUv + vec2(cos(ang), sin(ang)) * (ring * px)));
+        if (tap.a > 0.02) {
+          vec3 tLin = ldiSrgbToLinear(tap.rgb);
+          float luma = dot(tLin, vec3(0.2126, 0.7152, 0.0722));
+          float w = tap.a * (1.0 + smoothstep(0.55, 1.25, luma) * coc * 1.2);
+          accRgb += tLin * w;
+          accW += w;
+        }
+      }
+      col = accRgb / max(0.001, accW);
     }
 
     // Subtle cinema vignette (disabled in exploded 3D stack view for clean plate inspection)
@@ -381,14 +443,17 @@ export const LDI_FRAGMENT_SHADER = /* glsl */ `
       float dist = length((vUv - 0.5) * vec2(1.12, 1.0));
       float vig = 1.0 - smoothstep(0.45, 1.02, dist) * (uVignette * 0.52);
       col *= vig;
-    } else {
+    }
+
+    vec3 displayCol = ldiLinearToSrgb(col);
+    if (uIsExploded >= 0.5) {
       // Hairline studio plate border in 3D exploded layer inspection mode
       float borderX = min(vUv.x, 1.0 - vUv.x);
       float borderY = min(vUv.y, 1.0 - vUv.y);
       float edge = 1.0 - smoothstep(0.002, 0.006, min(borderX, borderY));
-      col = mix(col, vec3(0.90, 0.60, 0.22), edge * 0.65);
+      displayCol = mix(displayCol, vec3(0.90, 0.60, 0.22), edge * 0.65);
     }
 
-    gl_FragColor = vec4(col, baseSample.a);
+    gl_FragColor = vec4(displayCol, baseSample.a);
   }
 `;

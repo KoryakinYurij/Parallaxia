@@ -10,6 +10,9 @@
 export const GLSL_FX_UNIFORMS = /* glsl */ `
   uniform sampler2D uEffectMaskTex0; // Channels R,G,B,A = spatial masks for shader effects 0..3
   uniform sampler2D uEffectMaskTex1; // Channels R,G,B,A = spatial masks for shader effects 4..7
+  uniform sampler2D uNormalMap;      // Optional MoGe-2 neural camera-space normal map (RGB -> [-1..1])
+  uniform float uHasNormalMap;       // 1.0 if neural normal map is loaded, 0.0 -> 16-bit depth Sobel fallback
+  uniform float uShadowSteps;        // Depth-aware screen-space shadow raymarch steps (10 SwiftShader / 14 GPU)
   uniform float uFxCount;            // Active shader effects count (0..8)
   uniform float uGodRaySamples;      // Radial scattering step budget (10 SwiftShader / 18 GPU)
   uniform vec4 uFxMeta[8];           // (typeCode 1..5, opacity, blendMode 0..3, speed)
@@ -17,6 +20,7 @@ export const GLSL_FX_UNIFORMS = /* glsl */ `
   uniform vec4 uFxColor[8];          // (r, g, b, primaryStrengthParam)
   uniform vec4 uFxParam1[8];         // type-specific parameters block 1
   uniform vec4 uFxParam2[8];         // type-specific parameters block 2
+  uniform vec4 uFxParam3[8];         // type-specific parameters block 3 (shadows, specular)
 
   uniform sampler2D uCustomCanvasTex0;
   uniform sampler2D uCustomCanvasTex1;
@@ -72,27 +76,88 @@ export const GLSL_FX_COMMON = /* glsl */ `
     return clamp(lo * hi, 0.0, 1.0);
   }
 
+  // Exact IEC 61966-2-1 sRGB <-> Scene-Referred Linear transfer functions
+  vec3 srgbToLinear(vec3 c) {
+    vec3 safe = max(c, vec3(0.0));
+    vec3 lo = safe / 12.92;
+    vec3 hi = pow((safe + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), safe));
+  }
+
+  vec3 linearToSrgb(vec3 c) {
+    vec3 safe = clamp(c, 0.0, 1.0);
+    vec3 lo = safe * 12.92;
+    vec3 hi = 1.055 * pow(safe, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), safe));
+  }
+
+  // Nuke / ACES-inspired Linear HDR Filmic Highlight Rolloff:
+  // Identity-matched below knee (0.68) so already-graded plates never suffer double-tonemapping,
+  // while smoothly rolling off HDR energy > 0.68 with natural incandescent desaturation.
+  vec3 applyFilmicHighlightRolloff(vec3 col) {
+    vec3 pos = max(col, vec3(0.0));
+    float maxC = max(pos.r, max(pos.g, pos.b));
+    const float knee = 0.68;
+    if (maxC <= knee) return pos;
+    const float headroom = 1.0 - knee;
+    float excess = maxC - knee;
+    float compressedMax = knee + (headroom * excess) / (headroom + excess);
+    vec3 mapped = pos * (compressedMax / max(1e-5, maxC));
+    float desat = clamp((maxC - 0.95) / (maxC + 1.15), 0.0, 0.55);
+    float luma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    return clamp(mix(mapped, vec3(luma), desat), 0.0, 1.0);
+  }
+
+  // Reconstruct camera-space surface normal from 16-bit depth Sobel + optional MoGe-2 neural normal map
+  vec3 sampleSurfaceNormal(vec2 uv, vec4 bounds, float normalStrength) {
+    vec2 eps = uTexelSize * 2.2;
+    float dTL = texture2D(uDepthMap, clampToRect(uv + vec2(-eps.x,  eps.y), bounds)).r;
+    float dTC = texture2D(uDepthMap, clampToRect(uv + vec2(   0.0,  eps.y), bounds)).r;
+    float dTR = texture2D(uDepthMap, clampToRect(uv + vec2( eps.x,  eps.y), bounds)).r;
+    float dML = texture2D(uDepthMap, clampToRect(uv + vec2(-eps.x,    0.0), bounds)).r;
+    float dMR = texture2D(uDepthMap, clampToRect(uv + vec2( eps.x,    0.0), bounds)).r;
+    float dBL = texture2D(uDepthMap, clampToRect(uv + vec2(-eps.x, -eps.y), bounds)).r;
+    float dBC = texture2D(uDepthMap, clampToRect(uv + vec2(   0.0, -eps.y), bounds)).r;
+    float dBR = texture2D(uDepthMap, clampToRect(uv + vec2( eps.x, -eps.y), bounds)).r;
+
+    float gx = (dTR + 2.0 * dMR + dBR) - (dTL + 2.0 * dML + dBL);
+    float gy = (dTL + 2.0 * dTC + dTR) - (dBL + 2.0 * dBC + dBR);
+    float nStr = max(0.25, normalStrength) * 3.0;
+    vec3 sobelN = normalize(vec3(-gx * nStr, -gy * nStr, 1.0));
+
+    if (uHasNormalMap > 0.5) {
+      vec3 rawN = texture2D(uNormalMap, clampToRect(uv, bounds)).rgb * 2.0 - 1.0;
+      rawN.z = max(0.08, rawN.z);
+      vec3 neuralN = normalize(rawN);
+      return normalize(mix(sobelN, neuralN, 0.84));
+    }
+    return sobelN;
+  }
+
   vec3 blendFxColor(vec3 base, vec3 fxCol, float alpha, float mode) {
     float a = clamp(alpha, 0.0, 1.0);
     if (a <= 0.0005) return base;
     if (mode < 0.5) {
-      // 0: normal
+      // 0: normal (linear premult-safe mix)
       return mix(base, fxCol, a);
     } else if (mode < 1.5) {
-      // 1: screen (preserves highlights without harsh clipping)
-      vec3 screened = 1.0 - (1.0 - base) * (1.0 - fxCol);
-      return mix(base, screened, a);
+      // 1: HDR-safe linear screen (never produces negative values when base > 1.0)
+      vec3 damp = max(vec3(0.0), 1.0 - min(vec3(1.0), base));
+      return base + fxCol * a * damp;
     } else if (mode < 2.5) {
-      // 2: additive with soft cinema highlight rolloff
-      return base + fxCol * a * (1.0 - base * 0.24);
+      // 2: physical linear additive (Filmic HDR shoulder compresses highlights cleanly at output)
+      return base + fxCol * a;
     }
-    // 3: soft-light
+    // 3: soft-light in [0..1] preserving HDR headroom above 1.0
+    vec3 clampedBase = clamp(base, 0.0, 1.0);
+    vec3 hdrExcess = max(base - 1.0, vec3(0.0));
+    vec3 clampedFx = clamp(fxCol, 0.0, 1.0);
     vec3 soft = mix(
-      2.0 * base * fxCol + base * base * (1.0 - 2.0 * fxCol),
-      sqrt(max(vec3(0.0001), base)) * (2.0 * fxCol - 1.0) + 2.0 * base * (1.0 - fxCol),
-      step(0.5, fxCol)
+      2.0 * clampedBase * clampedFx + clampedBase * clampedBase * (1.0 - 2.0 * clampedFx),
+      sqrt(max(vec3(0.0001), clampedBase)) * (2.0 * clampedFx - 1.0) + 2.0 * clampedBase * (1.0 - clampedFx),
+      step(0.5, clampedFx)
     );
-    return mix(base, soft, a);
+    return mix(clampedBase, soft, a) + hdrExcess;
   }
 `;
 
@@ -191,9 +256,9 @@ export const GLSL_FX_VOLUMETRIC_FOG = /* glsl */ `
     float fogNoise = smoothstep(0.20, 0.86, mistA * 0.68 + mistB * 0.32);
     float fogDensity = fogNoise * colP.w;
 
-    // Preserve photographic black-level floor & add subtle film grain matching
-    float grainNoise = (fxHash21(hitUv * 420.0 + fract(uTime * 1.7)) - 0.5) * p2.w;
-    vec3 fogRgb = max(colP.rgb, p2.rgb) + vec3(grainNoise);
+    // Convert sRGB fog & black-level colors to Linear space + subtle photographic grain
+    float grainNoise = (fxHash21(hitUv * 420.0 + fract(uTime * 1.7)) - 0.5) * (p2.w * 0.65);
+    vec3 fogRgb = max(srgbToLinear(colP.rgb), srgbToLinear(p2.rgb)) + vec3(grainNoise);
 
     // 1) Main Z-occluded volumetric mist inside depthRange
     float mainAlpha = clamp(fogDensity * sMask * zMask * meta.y, 0.0, 0.92);
@@ -305,14 +370,15 @@ export const GLSL_FX_GOD_RAYS = /* glsl */ `
     float intensity = clamp(
       scatter * (0.35 + 0.65 * shafts) * downwardBias * shimmer * radialFalloff * zGate * sMask * p2.y * meta.y,
       0.0,
-      0.85
+      0.95
     );
-    return blendFxColor(col, colP.rgb, intensity, meta.z);
+    return blendFxColor(col, srgbToLinear(colP.rgb) * 1.18, intensity, meta.z);
   }
 `;
 
 export const GLSL_FX_POINT_LIGHT = /* glsl */ `
-  // Module 4: Dynamic Flickering Point-Light with Sobel Depth-to-Normal Relighting
+  // Module 4: Dynamic Point-Light with Neural/16-bit Normal Relighting, Blinn-Phong Specular,
+  // and Depth-Aware Screen-Space Cast Shadow Raymarching (Linear HDR)
   vec3 applyPointLight(
     vec3 col,
     vec2 hitUv,
@@ -325,6 +391,7 @@ export const GLSL_FX_POINT_LIGHT = /* glsl */ `
     vec4 colP = uFxColor[idx];   // (r, g, b, intensity)
     vec4 p1 = uFxParam1[idx];    // (originU, originV, radius, lightZ)
     vec4 p2 = uFxParam2[idx];    // (flicker, flickerSpeed, normalStrength, coreGlow)
+    vec4 p3 = uFxParam3[idx];    // (shadowStrength, shadowSoftness, specularStrength, 0)
 
     vec2 originUv = p1.xy;
     float radius = max(0.04, p1.z);
@@ -343,27 +410,50 @@ export const GLSL_FX_POINT_LIGHT = /* glsl */ `
     float flickWave = 0.55 * sin(t) + 0.30 * sin(t * 2.37 + 1.3) + 0.15 * cos(t * 4.13 + 0.7);
     float flickerMul = max(0.35, 1.0 + p2.x * 0.38 * flickWave);
 
-    // 3x3 Sobel normal reconstruction from uDepthMap (clamped cleanly inside panel bounds)
-    vec2 eps = uTexelSize * 2.2;
-    float dTL = texture2D(uDepthMap, clampToRect(hitUv + vec2(-eps.x,  eps.y), bounds)).r;
-    float dTC = texture2D(uDepthMap, clampToRect(hitUv + vec2(   0.0,  eps.y), bounds)).r;
-    float dTR = texture2D(uDepthMap, clampToRect(hitUv + vec2( eps.x,  eps.y), bounds)).r;
-    float dML = texture2D(uDepthMap, clampToRect(hitUv + vec2(-eps.x,    0.0), bounds)).r;
-    float dMR = texture2D(uDepthMap, clampToRect(hitUv + vec2( eps.x,    0.0), bounds)).r;
-    float dBL = texture2D(uDepthMap, clampToRect(hitUv + vec2(-eps.x, -eps.y), bounds)).r;
-    float dBC = texture2D(uDepthMap, clampToRect(hitUv + vec2(   0.0, -eps.y), bounds)).r;
-    float dBR = texture2D(uDepthMap, clampToRect(hitUv + vec2( eps.x, -eps.y), bounds)).r;
-
-    float gx = (dTR + 2.0 * dMR + dBR) - (dTL + 2.0 * dML + dBL);
-    float gy = (dTL + 2.0 * dTC + dTR) - (dBL + 2.0 * dBC + dBR);
-    float nStr = p2.z * 3.2;
-    vec3 normal = normalize(vec3(-gx * nStr, -gy * nStr, 1.0));
+    // Hybrid Neural (MoGe-2) + 16-bit Depth Sobel surface normal
+    vec3 normal = sampleSurfaceNormal(hitUv, bounds, p2.z);
 
     float dz = (p1.w - hitDepth) * 0.65;
     vec3 lightDir = normalize(vec3(deltaMetric, dz + 0.22));
     float ndotl = clamp(dot(normal, lightDir), 0.0, 1.0);
     // Combine directional normal relighting with gentle ambient bounce near the light
-    float relightFactor = mix(0.42, 0.25 + 0.95 * pow(ndotl, 0.85), clamp(p2.z * 0.65, 0.0, 1.0));
+    float relightFactor = mix(0.42, 0.22 + 1.05 * pow(ndotl, 0.85), clamp(p2.z * 0.65, 0.0, 1.0));
+
+    // Subtle Blinn-Phong view-dependent specular sheen (wood railings, wet stone, metal, hair)
+    vec3 viewDir = vec3(0.0, 0.0, 1.0);
+    vec3 halfVec = normalize(lightDir + viewDir);
+    float spec = pow(clamp(dot(normal, halfVec), 0.0, 1.0), 20.0) * p3.z * ndotl;
+
+    // Depth-Aware Screen-Space Cast Shadow Raymarching from surface point toward light source
+    float shadowVis = 1.0;
+    float shadowStr = p3.x;
+    if (shadowStr > 0.01 && dist2D > 0.025) {
+      float steps = max(6.0, uShadowSteps);
+      float softness = max(0.018, p3.y);
+      // Interleaved hash jitter eliminates discrete step banding along penumbra
+      float jitter = fxHash21(hitUv * 317.0 + float(idx) * 19.3) * 0.85;
+      float occ = 0.0;
+      for (int s = 1; s <= 14; s++) {
+        if (float(s) > steps) break;
+        float frac = (float(s) - 0.5 + jitter * 0.5) / (steps + 0.5);
+        // Stop just before the emitter core so the lamp housing doesn't self-shadow everything
+        float tRay = frac * 0.90;
+        vec2 marchUv = clampToRect(mix(hitUv, originUv, tRay), bounds);
+        float sampleD = texture2D(uDepthMap, marchUv).r;
+        float rayZ = mix(hitDepth, p1.w, tRay);
+        // Occluder must sit measurably closer to camera than the light ray
+        float block = sampleD - (rayZ + 0.042);
+        if (block > 0.0) {
+          // Penumbra widens naturally with distance from occluder
+          float penumbra = smoothstep(0.0, softness * (0.7 + tRay * 1.1), block);
+          // Fade self-shadow right next to start point to avoid noisy self-intersection
+          float nearFade = smoothstep(0.06, 0.22, tRay);
+          occ = max(occ, penumbra * nearFade);
+          if (occ > 0.96) break;
+        }
+      }
+      shadowVis = mix(1.0, 1.0 - occ * 0.86, shadowStr);
+    }
 
     // Quadratic cinema distance falloff + depth corridor gate
     float att = pow(smoothstep(radius, 0.0, dist2D), 1.85);
@@ -374,12 +464,17 @@ export const GLSL_FX_POINT_LIGHT = /* glsl */ `
     float coreOcclude = 1.0 - smoothstep(p1.w + 0.14, p1.w + 0.30, hitDepth);
     float coreEnergy = coreAtt * p2.w * coreOcclude;
 
-    // Modulate relighting with surface albedo so dark wood/coats catch warm reflections realistically
-    vec3 surfaceBounce = colP.rgb * (0.42 + 0.85 * col);
-    float relightEnergy = att * relightFactor * zSurface * colP.w;
-    vec3 totalLight = (surfaceBounce * relightEnergy + colP.rgb * coreEnergy * colP.w) * flickerMul * sMask * meta.y;
+    // Linear-space surface bounce + specular + emitter core (Filmic rolloff handles HDR cleanly)
+    vec3 linearLightCol = srgbToLinear(colP.rgb);
+    vec3 surfaceBounce = linearLightCol * (0.28 + 1.15 * col);
+    vec3 specularBounce = linearLightCol * (0.55 + 0.65 * col) * spec;
+    float relightEnergy = att * zSurface * colP.w * shadowVis;
+    vec3 totalLight = (
+      (surfaceBounce * relightFactor + specularBounce) * relightEnergy +
+      linearLightCol * (coreEnergy * colP.w * 1.15)
+    ) * flickerMul * sMask * meta.y;
 
-    return blendFxColor(col, min(vec3(1.5), totalLight), 1.0, meta.z);
+    return blendFxColor(col, min(vec3(2.8), totalLight), 1.0, meta.z);
   }
 `;
 
@@ -522,7 +617,7 @@ export const GLSL_FX_CUSTOM_CANVAS = /* glsl */ `
         : texture2D(uCustomCanvasTex1, hitUv);
       float alpha = clamp(actor.a * meta.y * zMask * sMask, 0.0, 1.0);
       if (alpha < 0.004) continue;
-      outCol = blendFxColor(outCol, actor.rgb, alpha, meta.z);
+      outCol = blendFxColor(outCol, srgbToLinear(actor.rgb), alpha, meta.z);
     }
 
     return outCol;

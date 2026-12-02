@@ -19,6 +19,7 @@ interface CliArgs {
   featherPx?: number;
   fuseDepth?: string;
   haloWidthPx?: number;
+  engine?: 'rmbg' | 'birefnet';
   json: boolean;
 }
 
@@ -42,6 +43,7 @@ Options:
   --feather <px>        Slight mask edge feather in px (default: 0.6, 0 for binary)
   --fuse-depth <path>   Subject mode only: path to depth PNG or 'auto' to produce <slug>_depth_fused.png
   --halo-px <int>       Subject mode depth-edge fusion transition band width in px
+  --engine <rmbg|birefnet> Subject matting engine: fast RMBG-1.4 q8 (default) or Pro BiRefNet-Lite fp16
   --out-dir <dir>       Output directory for masks & fused depth (default: src/assets/images)
   --diag-dir <dir>      Output directory for visual verification preview PNG (default: .playwright-cli/diag)
   --json                Print structured JSON summary to stdout`);
@@ -76,6 +78,7 @@ function parseArgs(argv: string[]): CliArgs {
   let featherPx: number | undefined;
   let fuseDepth: string | undefined;
   let haloWidthPx: number | undefined;
+  let engine: 'rmbg' | 'birefnet' | undefined;
   let json = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -109,6 +112,12 @@ function parseArgs(argv: string[]): CliArgs {
       fuseDepth = argv[++i];
     } else if (token === '--halo-px') {
       haloWidthPx = Number(argv[++i]);
+    } else if (token === '--engine') {
+      const val = argv[++i];
+      if (val !== 'rmbg' && val !== 'birefnet') {
+        throw new Error(`Invalid --engine "${val}". Expected "rmbg" or "birefnet".`);
+      }
+      engine = val;
     } else if (token === '--out-dir') {
       outDir = argv[++i] || outDir;
     } else if (token === '--diag-dir') {
@@ -143,6 +152,7 @@ function parseArgs(argv: string[]): CliArgs {
     featherPx,
     fuseDepth,
     haloWidthPx,
+    engine,
     json,
   };
 }
@@ -215,6 +225,7 @@ async function main() {
   const res = await extractSubjectMatte(opts.input, {
     fuseDepth: opts.fuseDepth,
     edgeHaloWidthPx: Number.isFinite(opts.haloWidthPx) ? opts.haloWidthPx : undefined,
+    engine: opts.engine,
     allowFilePath: true,
   });
 

@@ -5,12 +5,13 @@ import {
   computeComicTourCamera,
   computeCoverCropTransform,
   computeExportDimensions,
+  encodeDepthBufferToHalfFloat,
   panelRectToWebGlUv,
   resolveTargetAspect,
 } from '../engine/depthPipeline';
 import {
   buildPackedEffectMaskAtlas,
-  createIdentityMaskTexture,
+  createEmptyMaskTexture,
   type PackedEffectMaskAtlas,
 } from '../engine/effects/maskAtlas';
 import {
@@ -67,6 +68,7 @@ interface ParallaxViewportProps {
   dockCollapsed: boolean;
   imageAssets: LoadedImageAssets | null;
   ldiAssets: ComputedLdiAssets | null;
+  normalMapCanvas: HTMLCanvasElement | null;
   fallbackImageUrl: string;
   onBrushPaint: (nx: number, ny: number, commit: boolean) => void;
 }
@@ -97,7 +99,16 @@ function detectSoftwareGl(): boolean {
 
 export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewportProps>(
   function ParallaxViewport(
-    { state, blueprint, dockCollapsed, imageAssets, ldiAssets, fallbackImageUrl, onBrushPaint },
+    {
+      state,
+      blueprint,
+      dockCollapsed,
+      imageAssets,
+      ldiAssets,
+      normalMapCanvas,
+      fallbackImageUrl,
+      onBrushPaint,
+    },
     ref,
   ) {
     const mountRef = useRef<HTMLDivElement | null>(null);
@@ -185,6 +196,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       [packedFx.shaderLayers, particleLayers, customCanvasLayers],
     );
     const maskAtlasRef = useRef<PackedEffectMaskAtlas | null>(null);
+    const normalTexRef = useRef<THREE.Texture | null>(null);
     const liveTimelineSecRef = useRef(0);
 
     // Three.js persistent engine objects stored in a ref so React updates never rebuild the WebGL context
@@ -216,7 +228,8 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         lastParamsKey: string;
         lastDrawnTime: number;
       }>;
-      identityMaskTex: THREE.DataTexture;
+      emptyMaskTex: THREE.DataTexture;
+      flatNormalTex: THREE.DataTexture;
       textures: THREE.Texture[];
       aspectRatio: number;
       renderNow: () => void;
@@ -418,8 +431,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       const pixelRatio = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
       renderer.setPixelRatio(pixelRatio);
       renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.02;
+      renderer.toneMapping = THREE.NoToneMapping;
       renderer.setClearColor(0x0b0d10, 1);
 
       const width = Math.max(320, container.clientWidth);
@@ -447,15 +459,22 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 40);
       camera.position.set(0, 0, 3.2);
 
-      // Placeholder 1x1 dark texture + 1x1 white identity mask + offscreen custom-canvas texture slots
+      // Placeholder 1x1 dark texture + 1x1 fail-closed empty mask + 1x1 flat OpenGL normal (+Z)
       const blankData = new Uint8Array([16, 19, 24, 255]);
       const blankTex = new THREE.DataTexture(blankData, 1, 1);
+      blankTex.colorSpace = THREE.NoColorSpace;
       blankTex.needsUpdate = true;
-      const identityMaskTex = createIdentityMaskTexture();
+      const flatNormalData = new Uint8Array([128, 128, 255, 255]);
+      const flatNormalTex = new THREE.DataTexture(flatNormalData, 1, 1);
+      flatNormalTex.colorSpace = THREE.NoColorSpace;
+      flatNormalTex.needsUpdate = true;
+      const emptyMaskTex = createEmptyMaskTexture();
 
+      // Custom GLSL shaders handle exact IEC sRGB -> Linear HDR -> Filmic -> sRGB conversion,
+      // so all sampled color/canvas textures remain raw sRGB bytes (NoColorSpace) to prevent double-gamma.
       const createCustomCanvasTexture = (canvas: HTMLCanvasElement) => {
         const tex = new THREE.CanvasTexture(canvas);
-        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.colorSpace = THREE.NoColorSpace;
         tex.premultiplyAlpha = false;
         tex.minFilter = THREE.LinearFilter;
         tex.magFilter = THREE.LinearFilter;
@@ -493,6 +512,8 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
           uColorMap: { value: blankTex },
           uDepthMap: { value: blankTex },
           uInpaintedBgMap: { value: blankTex },
+          uNormalMap: { value: flatNormalTex },
+          uHasNormalMap: { value: 0 },
           uParallaxOffset: { value: new THREE.Vector2(0, 0) },
           uDepthScale: { value: 0.28 },
           uConvergence: { value: 0.65 },
@@ -526,18 +547,20 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
             ],
           },
           uTime: { value: 0 },
-          uEffectMaskTex0: { value: identityMaskTex },
-          uEffectMaskTex1: { value: identityMaskTex },
+          uEffectMaskTex0: { value: emptyMaskTex },
+          uEffectMaskTex1: { value: emptyMaskTex },
           uFxCount: { value: 0 },
           uGodRaySamples: { value: isSoftwareGl ? 10 : 18 },
+          uShadowSteps: { value: isSoftwareGl ? 10 : 14 },
           uFxMeta: { value: makeVec4Array(MAX_SHADER_EFFECTS, 0, 0, 0, 1) },
           uFxDepth: { value: makeVec4Array(MAX_SHADER_EFFECTS, 0, 1, 0.06, 0) },
           uFxColor: { value: makeVec4Array(MAX_SHADER_EFFECTS, 1, 1, 1, 0) },
           uFxParam1: { value: makeVec4Array(MAX_SHADER_EFFECTS) },
           uFxParam2: { value: makeVec4Array(MAX_SHADER_EFFECTS) },
+          uFxParam3: { value: makeVec4Array(MAX_SHADER_EFFECTS) },
           uCustomCanvasTex0: { value: customCanvasSlots[0].texture },
           uCustomCanvasTex1: { value: customCanvasSlots[1].texture },
-          uCustomCanvasMaskTex: { value: identityMaskTex },
+          uCustomCanvasMaskTex: { value: emptyMaskTex },
           uCustomCanvasCount: { value: 0 },
           uCustomCanvasMeta: { value: makeVec4Array(MAX_CUSTOM_CANVAS_LAYERS, 0, 0, 0, 0) },
           uCustomCanvasDepth: { value: makeVec4Array(MAX_CUSTOM_CANVAS_LAYERS, 0, 1, 0.06, 0) },
@@ -667,7 +690,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
             uDepthScale: { value: 0.28 },
             uConvergence: { value: 0.65 },
             uDepthMap: { value: blankTex },
-            uParticleMaskTex: { value: identityMaskTex },
+            uParticleMaskTex: { value: emptyMaskTex },
             uMaskChannel: { value: slot },
             uHasSpatialMask: { value: 0 },
             uSoftDepthFade: { value: 0.08 },
@@ -849,17 +872,20 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
             const colorU = pomMaterial.uniforms.uFxColor.value as THREE.Vector4[];
             const p1U = pomMaterial.uniforms.uFxParam1.value as THREE.Vector4[];
             const p2U = pomMaterial.uniforms.uFxParam2.value as THREE.Vector4[];
+            const p3U = pomMaterial.uniforms.uFxParam3.value as THREE.Vector4[];
             for (let i = 0; i < packed.count; i++) {
               const m = packed.meta[i];
               const d = packed.depth[i];
               const c = packed.color[i];
               const p1 = packed.param1[i];
               const p2 = packed.param2[i];
+              const p3 = packed.param3[i];
               metaU[i].set(m[0], m[1], m[2], m[3]);
               depthU[i].set(d[0], d[1], d[2], d[3]);
               colorU[i].set(c[0], c[1], c[2], c[3]);
               p1U[i].set(p1[0], p1[1], p1[2], p1[3]);
               p2U[i].set(p2[0], p2[1], p2[2], p2[3]);
+              p3U[i].set(p3[0], p3[1], p3[2], p3[3]);
             }
           }
 
@@ -990,7 +1016,9 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
                   ? 3
                   : s.depthOverlay === 'masks'
                     ? 4
-                    : 0;
+                    : s.depthOverlay === 'normals'
+                      ? 5
+                      : 0;
           pomMaterial.uniforms.uOverlayMode.value = overlayCode;
           pomMaterial.uniforms.uSplitX.value = 0.5 + ptr.x * 0.38;
         } else {
@@ -1226,7 +1254,8 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         stageGrid,
         particleSlots,
         customCanvasSlots,
-        identityMaskTex,
+        emptyMaskTex,
+        flatNormalTex,
         textures: [blankTex],
         aspectRatio: 9 / 16,
         renderNow,
@@ -1308,7 +1337,10 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         engineRef.current?.textures.forEach((t) => t.dispose());
         maskAtlasRef.current?.dispose();
         maskAtlasRef.current = null;
-        identityMaskTex.dispose();
+        normalTexRef.current?.dispose();
+        normalTexRef.current = null;
+        emptyMaskTex.dispose();
+        flatNormalTex.dispose();
         planeGeo.dispose();
         gridGeo.dispose();
         gridMat.dispose();
@@ -1330,15 +1362,16 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       };
     }, []);
 
-    // Upload updated HD photo + LDI + Depth CanvasTextures into the live Three.js engine without tearing down WebGL
+    // Upload updated HD photo + LDI + 16-bit R16F HalfFloat Depth texture into the live Three.js engine
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng || !imageAssets || !ldiAssets) return;
 
       const maxAniso = eng.renderer.capabilities.getMaxAnisotropy();
-      const makeTex = (canvas: HTMLCanvasElement, isColor: boolean) => {
+      // Raw sRGB bytes (NoColorSpace): fragment shaders perform exact IEC sRGB->Linear->Filmic->sRGB
+      const makeTex = (canvas: HTMLCanvasElement) => {
         const tex = new THREE.CanvasTexture(canvas);
-        tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.colorSpace = THREE.NoColorSpace;
         tex.minFilter = THREE.LinearFilter;
         tex.magFilter = THREE.LinearFilter;
         tex.generateMipmaps = false;
@@ -1347,11 +1380,46 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         return tex;
       };
 
-      const colorTex = makeTex(imageAssets.sourceCanvas, true);
-      const depthTex = makeTex(ldiAssets.depthCanvas, false);
-      const bgTex = makeTex(ldiAssets.backgroundCanvas, true);
-      const midTex = makeTex(ldiAssets.midgroundCanvas, true);
-      const fgTex = makeTex(ldiAssets.foregroundCanvas, true);
+      const makeHalfFloatDepthTex = (): THREE.Texture => {
+        if (
+          eng.renderer.capabilities.isWebGL2 &&
+          ldiAssets.adjustedDepth.length === ldiAssets.depthWidth * ldiAssets.depthHeight
+        ) {
+          try {
+            const halfBits = encodeDepthBufferToHalfFloat(
+              ldiAssets.adjustedDepth,
+              ldiAssets.depthWidth,
+              ldiAssets.depthHeight,
+              true,
+            );
+            const tex = new THREE.DataTexture(
+              halfBits,
+              ldiAssets.depthWidth,
+              ldiAssets.depthHeight,
+              THREE.RedFormat,
+              THREE.HalfFloatType,
+            );
+            tex.colorSpace = THREE.NoColorSpace;
+            tex.flipY = false;
+            tex.minFilter = THREE.LinearFilter;
+            tex.magFilter = THREE.LinearFilter;
+            tex.wrapS = THREE.ClampToEdgeWrapping;
+            tex.wrapT = THREE.ClampToEdgeWrapping;
+            tex.generateMipmaps = false;
+            tex.needsUpdate = true;
+            return tex;
+          } catch {
+            // Fall back to 8-bit CanvasTexture if driver rejects R16F upload
+          }
+        }
+        return makeTex(ldiAssets.depthCanvas);
+      };
+
+      const colorTex = makeTex(imageAssets.sourceCanvas);
+      const depthTex = makeHalfFloatDepthTex();
+      const bgTex = makeTex(ldiAssets.backgroundCanvas);
+      const midTex = makeTex(ldiAssets.midgroundCanvas);
+      const fgTex = makeTex(ldiAssets.foregroundCanvas);
 
       const oldTextures = eng.textures;
       eng.textures = [colorTex, depthTex, bgTex, midTex, fgTex];
@@ -1384,12 +1452,48 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       oldTextures.forEach((t) => t.dispose());
     }, [imageAssets, ldiAssets]);
 
+    // Upload optional MoGe-2 neural surface normal map independently of depth/LDI rebuilds
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+
+      const prevNormal = normalTexRef.current;
+      if (!normalMapCanvas) {
+        normalTexRef.current = null;
+        eng.pomMaterial.uniforms.uNormalMap.value = eng.flatNormalTex;
+        eng.pomMaterial.uniforms.uHasNormalMap.value = 0;
+        prevNormal?.dispose();
+        return;
+      }
+
+      const tex = new THREE.CanvasTexture(normalMapCanvas);
+      tex.colorSpace = THREE.NoColorSpace;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.generateMipmaps = false;
+      tex.needsUpdate = true;
+
+      normalTexRef.current = tex;
+      eng.pomMaterial.uniforms.uNormalMap.value = tex;
+      eng.pomMaterial.uniforms.uHasNormalMap.value = 1;
+      prevNormal?.dispose();
+    }, [normalMapCanvas]);
+
     // Build & upload packed RGBA spatial mask atlas only when spatial mask geometry/URLs change
     // (scrubbing layer opacity/intensity updates shader uniforms directly without rebuilding textures)
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
       let cancelled = false;
+      // Fail-closed while async external maskUrl PNGs load so stale/all-white masks never warp the whole frame
+      eng.pomMaterial.uniforms.uEffectMaskTex0.value = eng.emptyMaskTex;
+      eng.pomMaterial.uniforms.uEffectMaskTex1.value = eng.emptyMaskTex;
+      eng.pomMaterial.uniforms.uCustomCanvasMaskTex.value = eng.emptyMaskTex;
+      eng.particleSlots.forEach((slot) => {
+        slot.material.uniforms.uParticleMaskTex.value = eng.emptyMaskTex;
+      });
       buildPackedEffectMaskAtlas(
         packedFxRef.current.shaderLayers,
         particleLayersRef.current,
@@ -1511,6 +1615,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         data-scene={state.sceneId}
         data-aspect={state.frameAspect}
         data-overlay={state.depthOverlay}
+        data-has-normals={normalMapCanvas ? '1' : '0'}
         data-time={state.lockedTimeSec !== null ? state.lockedTimeSec.toFixed(3) : 'live'}
         data-sim-time={
           state.lockedTimeSec !== null

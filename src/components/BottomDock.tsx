@@ -12,6 +12,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   SplitSquareHorizontal,
   Upload,
 } from 'lucide-react';
@@ -39,11 +40,15 @@ interface BottomDockProps {
   depthSource: DepthSourceKind;
   aiDepthBusy: boolean;
   aiDepthNote: string | null;
+  lamaBusy: boolean;
+  lamaNote: string | null;
+  normalsBusy: boolean;
   comicNote: string | null;
   ldiAssets: ComputedLdiAssets | null;
   collapsed: boolean;
   hasExternalDepth: boolean;
   hasCleanPlate: boolean;
+  hasNormalMap: boolean;
   timelineSec: number;
   hasModifiedEffects: boolean;
   onToggleCollapse: () => void;
@@ -54,6 +59,8 @@ interface BottomDockProps {
   onResetEffects: () => void;
   onSelectScene: (sceneId: string) => void;
   onRunAiDepth: () => void;
+  onRunLaMaInpaint: () => void;
+  onRunAiNormals: () => void;
   onSelectComicMode: (mode: ComicPlaybackMode) => void;
   onSelectComicLayout: (layout: ComicLayoutPreset) => void;
   onChangeComicSplitRatio: (ratio: number) => void;
@@ -113,6 +120,7 @@ const OVERLAY_OPTIONS: ReadonlyArray<{ id: DepthViewOverlay; label: string }> = 
   { id: 'final', label: 'Итог 2.5D' },
   { id: 'grayscale', label: 'Ч/Б глубина' },
   { id: 'heatmap', label: 'Теплокарта' },
+  { id: 'normals', label: 'Нормали' },
   { id: 'split', label: 'До / После' },
   { id: 'masks', label: 'Маски / Зоны' },
 ];
@@ -124,7 +132,7 @@ const BRUSH_OPTIONS: ReadonlyArray<{ id: DepthBrushTool; label: string }> = [
 ];
 
 const DEPTH_SOURCE_LABELS: Record<DepthSourceKind, string> = {
-  'ai-onnx': 'Depth Anything V2 AI',
+  'ai-onnx': 'Depth Anything V2 Base',
   blueprint: 'Blueprint + Guided Filter',
   'external-png': 'Внешняя PNG + Guided',
   painted: 'Правка кистью',
@@ -220,11 +228,15 @@ export function BottomDock({
   depthSource,
   aiDepthBusy,
   aiDepthNote,
+  lamaBusy,
+  lamaNote,
+  normalsBusy,
   comicNote,
   ldiAssets,
   collapsed,
   hasExternalDepth,
   hasCleanPlate,
+  hasNormalMap,
   timelineSec,
   hasModifiedEffects,
   onToggleCollapse,
@@ -235,6 +247,8 @@ export function BottomDock({
   onResetEffects,
   onSelectScene,
   onRunAiDepth,
+  onRunLaMaInpaint,
+  onRunAiNormals,
   onSelectComicMode,
   onSelectComicLayout,
   onChangeComicSplitRatio,
@@ -991,18 +1005,28 @@ export function BottomDock({
               </div>
             </div>
 
-            {/* Unboxed quantitative summary + Clean Plate override */}
+            {/* Unboxed quantitative summary + LaMa Neural Clean Plate override */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8F98A8] pt-1 border-t border-white/[0.06]">
-              <div className="flex items-center gap-2 font-mono tabular-nums">
-                <span>Зона дисокклюзии: {ldiAssets ? `${ldiAssets.holeCoveragePercent}%` : '—'}</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {ldiAssets?.usingCleanPlate
-                    ? 'Источник: HD Clean Plate'
-                    : `Восстановлено пикселей: ${ldiAssets ? ldiAssets.filledPixels.toLocaleString('ru-RU') : '—'}`}
+              <div className="flex items-center gap-2 font-mono tabular-nums min-w-0">
+                <span className="truncate">
+                  {lamaNote ||
+                    `Зона дисокклюзии: ${ldiAssets ? `${ldiAssets.holeCoveragePercent}%` : '—'} · ${
+                      ldiAssets?.usingCleanPlate
+                        ? 'Источник: HD Clean Plate'
+                        : `Восстановлено: ${ldiAssets ? ldiAssets.filledPixels.toLocaleString('ru-RU') : '—'} пикс.`
+                    }`}
                 </span>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  disabled={lamaBusy}
+                  onClick={onRunLaMaInpaint}
+                  className="flex items-center gap-1.5 rounded-md border border-[#E59838]/45 bg-[#251E15] px-2.5 py-1 text-xs font-medium text-[#F4B867] hover:bg-[#31271A] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{lamaBusy ? 'Расчёт LaMa...' : 'Нейро-фон (LaMa)'}</span>
+                </button>
                 <input
                   ref={cleanPlateInputRef}
                   type="file"
@@ -1137,15 +1161,24 @@ export function BottomDock({
                 />
               </div>
 
-              <div className="sm:col-span-5 flex flex-wrap items-center justify-end gap-2">
+              <div className="sm:col-span-5 flex flex-wrap items-center justify-end gap-1.5">
                 <button
                   type="button"
                   disabled={aiDepthBusy}
                   onClick={onRunAiDepth}
-                  className="flex items-center gap-1.5 rounded-md bg-[#E59838] px-3 py-2 text-xs font-semibold text-[#0B0D10] hover:bg-[#EEAA52] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                  className="flex items-center gap-1.5 rounded-md bg-[#E59838] px-2.5 py-2 text-xs font-semibold text-[#0B0D10] hover:bg-[#EEAA52] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Cpu className="h-3.5 w-3.5" />
                   <span>{aiDepthBusy ? 'Расчёт AI...' : 'Авто-глубина AI'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={normalsBusy}
+                  onClick={onRunAiNormals}
+                  className="flex items-center gap-1.5 rounded-md border border-sky-400/35 bg-[#15222E] px-2.5 py-2 text-xs font-medium text-sky-200 hover:bg-[#1C2E3F] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{normalsBusy ? 'Нормали...' : hasNormalMap ? 'Обн. нормали' : 'AI Нормали'}</span>
                 </button>
                 <input
                   ref={depthInputRef}
@@ -1182,10 +1215,11 @@ export function BottomDock({
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8F98A8] pt-1 border-t border-white/[0.06]">
               <span>
-                Рисуйте по кадру (белый — ближе, чёрный — дальше) или нажмите «Авто-глубина AI» (локальная модель Depth Anything V2).
+                Рисуйте по кадру (белый — ближе, чёрный — дальше) · 16-бит R16F буфер · Depth Anything V2 Base + MoGe-2 нормали.
               </span>
               <span className="font-mono tabular-nums whitespace-nowrap">
                 {DEPTH_SOURCE_LABELS[depthSource]}
+                {hasNormalMap ? ' · MoGe-2 Normals' : ''}
               </span>
             </div>
           </div>

@@ -1409,6 +1409,9 @@ export function parseAndValidateSceneManifest(
       ...(typeof obj.depthMapUrl === 'string' && obj.depthMapUrl.trim()
         ? { depthMapUrl: obj.depthMapUrl.trim() }
         : {}),
+      ...(typeof obj.normalMapUrl === 'string' && obj.normalMapUrl.trim()
+        ? { normalMapUrl: obj.normalMapUrl.trim() }
+        : {}),
       ...(typeof obj.cleanPlateUrl === 'string' && obj.cleanPlateUrl.trim()
         ? { cleanPlateUrl: obj.cleanPlateUrl.trim() }
         : {}),
@@ -1501,6 +1504,145 @@ export function depthBufferToGrayscaleRgba(depth: Float32Array): Uint8ClampedArr
     out[idx + 3] = 255;
   }
   return out;
+}
+
+/**
+ * Pure IEEE-754 binary16 (HalfFloat) encoder for zero-quantization WebGL2 R16F depth textures.
+ * Preserves 10-bit mantissa precision (~1024+ smooth linear steps across [0.06..1.0]) and
+ * supports native hardware WebGL2 LINEAR filtering with zero byte-carry artifacts.
+ */
+const _f32Scratch = new Float32Array(1);
+const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+
+export function float32ToHalfBits(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  _f32Scratch[0] = value;
+  const x = _u32Scratch[0];
+  const sign = (x >>> 16) & 0x8000;
+  const mantissa = x & 0x007fffff;
+  const exp = (x >>> 23) & 0xff;
+
+  if (exp === 0xff) {
+    return sign | 0x7c00 | (mantissa ? 1 : 0);
+  }
+  const halfExp = exp - 127 + 15;
+  if (halfExp >= 0x1f) {
+    return sign | 0x7c00;
+  }
+  if (halfExp <= 0) {
+    if (halfExp < -10) return sign;
+    const m = (mantissa | 0x00800000) >>> (1 - halfExp);
+    return sign | ((m + 0x00001000) >>> 13);
+  }
+  return sign | (halfExp << 10) | ((mantissa + 0x00001000) >>> 13);
+}
+
+export function halfBitsToFloat32(h: number): number {
+  const sign = (h & 0x8000) ? -1 : 1;
+  const exp = (h >>> 10) & 0x1f;
+  const frac = h & 0x03ff;
+  if (exp === 0) {
+    return sign * Math.pow(2, -14) * (frac / 1024);
+  }
+  if (exp === 31) {
+    return frac ? Number.NaN : sign * Infinity;
+  }
+  return sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
+}
+
+/**
+ * Encodes a [0..1] Float32Array depth map (top-left row order) into a WebGL2 R16F Uint16Array.
+ * Set flipY=true when uploading to THREE.DataTexture with default flipY=false so UV (0,0) maps to bottom-left.
+ */
+export function encodeDepthBufferToHalfFloat(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  flipY = true,
+): Uint16Array {
+  const out = new Uint16Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const srcRow = (flipY ? height - 1 - y : y) * width;
+    const dstRow = y * width;
+    for (let x = 0; x < width; x++) {
+      out[dstRow + x] = float32ToHalfBits(clamp(depth[srcRow + x] ?? 0, 0, 1));
+    }
+  }
+  return out;
+}
+
+/**
+ * Exact IEC 61966-2-1 sRGB <-> Linear transfer functions (mirrors GLSL srgbToLinear / linearToSrgb).
+ */
+export function srgbChannelToLinear(c: number): number {
+  const v = clamp(c, 0, 1);
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+export function linearChannelToSrgb(c: number): number {
+  const v = Math.max(0, c);
+  const clamped = Math.min(1, v);
+  return clamped <= 0.0031308
+    ? clamped * 12.92
+    : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+}
+
+/**
+ * Scene-referred Linear HDR Filmic Highlight Rolloff (Nuke / ACES-inspired soft shoulder):
+ * - Preserves display-referred plate shadows & midtones identically below the knee (0.68) so already-graded
+ *   photographs are never double-tonemapped or crushed.
+ * - Smoothly compresses HDR linear energy > 0.68 toward 1.0 with natural ACES-style highlight desaturation,
+ *   eliminating harsh RGB channel clipping on flickering lamps, god rays, and specular bokeh.
+ */
+export function applyFilmicHighlightRolloffLinear(
+  r: number,
+  g: number,
+  b: number,
+): [number, number, number] {
+  const knee = 0.68;
+  const maxC = Math.max(0, r, g, b);
+  if (maxC <= knee) {
+    return [Math.max(0, r), Math.max(0, g), Math.max(0, b)];
+  }
+  const headroom = 1.0 - knee; // 0.32
+  const excess = maxC - knee;
+  // C1-continuous rational filmic shoulder: slope = 1.0 at x = knee, asymptote = 1.0 as x -> inf
+  const compressedMax = knee + (headroom * excess) / (headroom + excess);
+  const scale = compressedMax / Math.max(1e-5, maxC);
+  let nr = Math.max(0, r) * scale;
+  let ng = Math.max(0, g) * scale;
+  let nb = Math.max(0, b) * scale;
+  // Subtle ACES-like highlight chromaticity rolloff toward incandescent white for strong HDR (> 1.0)
+  const desat = clamp((maxC - 0.95) / (maxC + 1.15), 0, 0.55);
+  const luma = nr * 0.2126 + ng * 0.7152 + nb * 0.0722;
+  nr = nr + (luma - nr) * desat;
+  ng = ng + (luma - ng) * desat;
+  nb = nb + (luma - nb) * desat;
+  return [clamp(nr, 0, 1), clamp(ng, 0, 1), clamp(nb, 0, 1)];
+}
+
+/**
+ * Pure mirror of GLSL Depth-Aware Gather Bokeh tap weighting (McGuire / Jimenez foreground-bleed guard).
+ * Ensures sharp foreground edges never bleed halos onto blurry backgrounds, and blurry backgrounds never
+ * leak onto sharp foreground silhouettes.
+ */
+export function computeDepthAwareBokehTapWeight(
+  centerDepth: number,
+  centerCoc: number,
+  tapDepth: number,
+  tapCoc: number,
+): number {
+  const depthDiff = tapDepth - centerDepth;
+  if (depthDiff > 0.035) {
+    // Neighbor is closer than center: contribute ONLY if the foreground neighbor itself is defocused
+    return smoothstep(0.015, 0.09, tapCoc);
+  }
+  if (depthDiff < -0.035) {
+    // Neighbor is farther than center: block blurry background from bleeding onto a sharp foreground pixel
+    return smoothstep(0.015, 0.08, centerCoc);
+  }
+  // Same depth plane: full optical aperture contribution
+  return 1.0;
 }
 
 export function disocclusionMaskToRgba(mask: Uint8Array): Uint8ClampedArray {

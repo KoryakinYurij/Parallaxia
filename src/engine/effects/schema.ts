@@ -525,6 +525,18 @@ export function parseSceneEffectLayer(
         typeof obj.coreGlow === 'number' && Number.isFinite(obj.coreGlow)
           ? clamp(obj.coreGlow, 0, 1.5)
           : 0.55,
+      shadowStrength:
+        typeof obj.shadowStrength === 'number' && Number.isFinite(obj.shadowStrength)
+          ? clamp(obj.shadowStrength, 0, 1.0)
+          : 0.48,
+      shadowSoftness:
+        typeof obj.shadowSoftness === 'number' && Number.isFinite(obj.shadowSoftness)
+          ? clamp(obj.shadowSoftness, 0.015, 0.25)
+          : 0.06,
+      specularStrength:
+        typeof obj.specularStrength === 'number' && Number.isFinite(obj.specularStrength)
+          ? clamp(obj.specularStrength, 0, 1.5)
+          : 0.28,
     };
     return { ok: true, effect };
   }
@@ -823,6 +835,29 @@ export function rasterizeEffectSpatialMask(
   return out;
 }
 
+/**
+ * Combines a procedural spatial mask (polygon/emitter/rect) with an external SlimSAM/matte PNG mask.
+ * CRITICAL (Fail-Closed): When an effect explicitly specifies `maskUrl` (`hasExternalMaskUrl = true`)
+ * but the external PNG fails to load (`external === null`), returns an all-zero mask instead of falling
+ * back to the unconstrained all-white `procedural` buffer (prevents puppet-sway / flow-motion from
+ * distorting the entire frame on 404 or transient load errors).
+ */
+export function combineProceduralAndExternalMask(
+  procedural: Uint8Array,
+  external: Uint8Array | null,
+  hasExternalMaskUrl: boolean,
+): Uint8Array {
+  if (!hasExternalMaskUrl) return procedural;
+  if (!external || external.length !== procedural.length) {
+    return new Uint8Array(procedural.length);
+  }
+  const combined = new Uint8Array(procedural.length);
+  for (let i = 0; i < procedural.length; i++) {
+    combined[i] = Math.round((procedural[i] * external[i]) / 255);
+  }
+  return combined;
+}
+
 export interface PackedShaderEffectsUniforms {
   count: number;
   shaderLayers: ShaderEffectLayer[];
@@ -831,6 +866,7 @@ export interface PackedShaderEffectsUniforms {
   color: Array<[number, number, number, number]>;
   param1: Array<[number, number, number, number]>;
   param2: Array<[number, number, number, number]>;
+  param3: Array<[number, number, number, number]>;
   lightSources: SceneLightSourceUniform[];
 }
 
@@ -882,6 +918,7 @@ export function packShaderEffectUniforms(
   const color: Array<[number, number, number, number]> = [];
   const param1: Array<[number, number, number, number]> = [];
   const param2: Array<[number, number, number, number]> = [];
+  const param3: Array<[number, number, number, number]> = [];
 
   for (let i = 0; i < MAX_SHADER_EFFECTS; i++) {
     const fx = shaderLayers[i];
@@ -891,6 +928,7 @@ export function packShaderEffectUniforms(
       color.push([1, 1, 1, 0]);
       param1.push([0, 0, 0, 0]);
       param2.push([0, 0, 0, 0]);
+      param3.push([0, 0, 0, 0]);
       continue;
     }
 
@@ -921,6 +959,7 @@ export function packShaderEffectUniforms(
         clamp(fx.lightWrap ?? 0.35, 0, 1.0),
       ]);
       param2.push([bl[0], bl[1], bl[2], clamp(fx.grain ?? 0.025, 0, 0.15)]);
+      param3.push([0, 0, 0, 0]);
     } else if (fx.type === 'god-rays') {
       color.push([rgb[0], rgb[1], rgb[2], clamp(fx.decay ?? 0.94, 0.8, 0.99)]);
       param1.push([
@@ -935,6 +974,7 @@ export function packShaderEffectUniforms(
         0,
         0,
       ]);
+      param3.push([0, 0, 0, 0]);
     } else if (fx.type === 'point-light') {
       const lightZ = fx.lightZ ?? (fx.depthRange[0] + fx.depthRange[1]) * 0.5;
       color.push([rgb[0], rgb[1], rgb[2], clamp(fx.intensity ?? 0.85, 0.05, 2.5)]);
@@ -950,6 +990,12 @@ export function packShaderEffectUniforms(
         clamp(fx.normalStrength ?? 1.25, 0, 2.5),
         clamp(fx.coreGlow ?? 0.55, 0, 1.5),
       ]);
+      param3.push([
+        clamp(fx.shadowStrength ?? 0.48, 0, 1.0),
+        clamp(fx.shadowSoftness ?? 0.06, 0.015, 0.25),
+        clamp(fx.specularStrength ?? 0.28, 0, 1.5),
+        0,
+      ]);
     } else if (fx.type === 'flow-motion') {
       const dir = fx.direction ?? [1, 0];
       color.push([rgb[0], rgb[1], rgb[2], clamp(fx.strength ?? 0.012, 0.001, 0.045)]);
@@ -960,6 +1006,7 @@ export function packShaderEffectUniforms(
         clamp(fx.noiseScale ?? 3.2, 1.0, 12.0),
       ]);
       param2.push([clamp(fx.turbulence ?? 0.35, 0, 1.0), 0, 0, 0]);
+      param3.push([0, 0, 0, 0]);
     } else {
       // puppet-sway
       const ampRad = (clamp(fx.amplitudeDeg ?? 2.2, 0, 18) * Math.PI) / 180;
@@ -977,6 +1024,7 @@ export function packShaderEffectUniforms(
         0,
       ]);
       param2.push([0, 0, 0, 0]);
+      param3.push([0, 0, 0, 0]);
     }
   }
 
@@ -988,6 +1036,7 @@ export function packShaderEffectUniforms(
     color,
     param1,
     param2,
+    param3,
     lightSources: extractSceneLightSources(effects),
   };
 }

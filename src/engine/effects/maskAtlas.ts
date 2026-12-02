@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { loadImageElement } from '../imageProcessor';
 import type { BaseSceneEffectLayer, CustomCanvasEffect, DepthParticlesEffect } from '../types';
 import {
+  combineProceduralAndExternalMask,
   MAX_CUSTOM_CANVAS_LAYERS,
   MAX_PARTICLE_LAYERS,
   MAX_SHADER_EFFECTS,
@@ -78,15 +79,15 @@ async function buildSingleLayerMask(
   let ext = externalCache.get(effect.maskUrl);
   if (ext === undefined) {
     ext = await sampleExternalMaskUrl(effect.maskUrl, size);
+    if (!ext) {
+      console.warn(
+        `[Parallaxia] Effect "${effect.id}" failed to load maskUrl "${effect.maskUrl}"; failing closed to an empty mask to prevent full-frame distortion.`,
+      );
+    }
     externalCache.set(effect.maskUrl, ext);
   }
-  if (!ext) return procedural;
 
-  const combined = new Uint8Array(total);
-  for (let i = 0; i < total; i++) {
-    combined[i] = Math.round((procedural[i] * ext[i]) / 255);
-  }
-  return combined;
+  return combineProceduralAndExternalMask(procedural, ext, true);
 }
 
 function packFourChannels(
@@ -109,10 +110,19 @@ function packFourChannels(
 }
 
 /**
- * Builds 1x1 all-white placeholder DataTexture for initial WebGL shader setup.
+ * Builds 1x1 all-white placeholder DataTexture.
  */
 export function createIdentityMaskTexture(): THREE.DataTexture {
   return makeMaskDataTexture(new Uint8Array([255, 255, 255, 255]), 1);
+}
+
+/**
+ * Builds 1x1 all-zero fail-closed placeholder DataTexture for masked effects
+ * while async external maskUrl PNGs are still loading (effects without spatial masks
+ * bypass the mask texture via dep.w < 0.5 / uHasSpatialMask < 0.5).
+ */
+export function createEmptyMaskTexture(): THREE.DataTexture {
+  return makeMaskDataTexture(new Uint8Array([0, 0, 0, 0]), 1);
 }
 
 /**

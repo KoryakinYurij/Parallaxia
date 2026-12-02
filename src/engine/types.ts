@@ -53,7 +53,7 @@ export type VideoExportFormat = 'mp4' | 'webm';
 
 export type InpaintAlgorithm = 'multipass' | 'mirror' | 'none';
 
-export type DepthViewOverlay = 'final' | 'grayscale' | 'heatmap' | 'split' | 'masks';
+export type DepthViewOverlay = 'final' | 'grayscale' | 'heatmap' | 'split' | 'masks' | 'normals';
 
 export type DepthBrushTool = 'near' | 'far' | 'smooth';
 
@@ -158,10 +158,16 @@ export interface PointLightEffect extends BaseSceneEffectLayer {
   flicker?: number;
   /** Flicker frequency multiplier [0.3..8] */
   flickerSpeed?: number;
-  /** Depth-to-Normal Sobel relighting weight [0..2.5] */
+  /** Depth-to-Normal / Neural Normal relighting weight [0..2.5] */
   normalStrength?: number;
   /** Direct volumetric halo around emitter core [0..1.5] */
   coreGlow?: number;
+  /** Depth-aware screen-space cast shadow strength [0..1] (default 0.48) */
+  shadowStrength?: number;
+  /** Penumbra softness for screen-space depth shadow raymarching [0.015..0.25] (default 0.06) */
+  shadowSoftness?: number;
+  /** Subtle Fresnel/Blinn-Phong surface specular sheen [0..1.5] (default 0.28) */
+  specularStrength?: number;
 }
 
 export interface FlowMotionEffect extends BaseSceneEffectLayer {
@@ -288,6 +294,8 @@ export interface StudioScenePreset {
   imageUrl: string;
   /** Optional pre-computed grayscale depth map PNG (bright = near, dark = far) */
   depthMapUrl?: string;
+  /** Optional pre-computed camera-space RGB normal map PNG (MoGe-2 / neural normals) */
+  normalMapUrl?: string;
   /** Optional generative clean-plate background PNG (foreground removed) overriding algorithmic inpainting */
   cleanPlateUrl?: string;
   /** Optional pre-defined comic panels for multi-scene pages */

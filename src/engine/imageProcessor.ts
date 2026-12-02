@@ -27,6 +27,10 @@ export interface ComputedLdiAssets {
   midgroundCanvas: HTMLCanvasElement;
   foregroundCanvas: HTMLCanvasElement;
   depthCanvas: HTMLCanvasElement;
+  /** Full-precision [0..1] Float32 depth map for 16-bit HalfFloat (R16F) WebGL2 upload */
+  adjustedDepth: Float32Array;
+  depthWidth: number;
+  depthHeight: number;
   foregroundPreviewUrl: string;
   holeMaskPreviewUrl: string;
   inpaintedPreviewUrl: string;
@@ -45,8 +49,26 @@ export interface AiDepthResult {
   panelCount: number;
 }
 
+export interface AiInpaintResult {
+  cleanPlateDataUrl: string;
+  maskDataUrl: string;
+  width: number;
+  height: number;
+  maskCoverage: number;
+  durationMs: number;
+  model: string;
+}
+
+export interface AiNormalsResult {
+  normalDataUrl: string;
+  width: number;
+  height: number;
+  durationMs: number;
+  model: string;
+}
+
 const MAX_DISPLAY_DIM = 1440;
-const MAX_PROC_DIM = 320;
+const MAX_PROC_DIM = 480;
 
 export function loadImageElement(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -132,9 +154,104 @@ export async function requestAiDepthEstimation(
     width: payload.width ?? 0,
     height: payload.height ?? 0,
     durationMs: payload.durationMs ?? 0,
-    model: payload.model ?? 'Depth Anything V2 Small',
+    model: payload.model ?? 'Depth Anything V2 Base',
     panelCount: payload.panelCount ?? 1,
   };
+}
+
+/**
+ * Calls local server-side LaMa Big-Mask Inpainting ONNX to generate a neural HD Clean Plate.
+ */
+export async function requestLaMaInpaint(params: {
+  image: string;
+  depthMap?: string;
+  mask?: string;
+  foregroundCut?: number;
+  dilationPx?: number;
+  signal?: AbortSignal;
+}): Promise<AiInpaintResult> {
+  const response = await fetch('/api/inpaint-plate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      image: params.image,
+      depthMap: params.depthMap,
+      mask: params.mask,
+      foregroundCut: params.foregroundCut,
+      dilationPx: params.dilationPx,
+    }),
+    signal: params.signal,
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as Partial<AiInpaintResult> & {
+    error?: string;
+  };
+  if (!response.ok || !payload.cleanPlateDataUrl) {
+    throw new Error(payload.error || 'Не удалось выполнить нейросетевое заполнение фона (LaMa).');
+  }
+  return {
+    cleanPlateDataUrl: payload.cleanPlateDataUrl,
+    maskDataUrl: payload.maskDataUrl ?? '',
+    width: payload.width ?? 0,
+    height: payload.height ?? 0,
+    maskCoverage: payload.maskCoverage ?? 0,
+    durationMs: payload.durationMs ?? 0,
+    model: payload.model ?? 'LaMa ONNX',
+  };
+}
+
+/**
+ * Calls local server-side MoGe-2 ViT-S Normal ONNX to estimate true camera-space surface normals.
+ */
+export async function requestNormalMapEstimation(
+  image: string,
+  signal?: AbortSignal,
+): Promise<AiNormalsResult> {
+  const response = await fetch('/api/estimate-normals', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image }),
+    signal,
+  });
+
+  const payload = (await response.json().catch(() => ({}))) as Partial<AiNormalsResult> & {
+    error?: string;
+  };
+  if (!response.ok || !payload.normalDataUrl) {
+    throw new Error(payload.error || 'Не удалось рассчитать карту нормалей (MoGe-2).');
+  }
+  return {
+    normalDataUrl: payload.normalDataUrl,
+    width: payload.width ?? 0,
+    height: payload.height ?? 0,
+    durationMs: payload.durationMs ?? 0,
+    model: payload.model ?? 'MoGe-2 Normals ONNX',
+  };
+}
+
+/**
+ * Loads an RGB camera-space normal map PNG into a bounded HTMLCanvasElement for WebGL2 upload.
+ */
+export async function loadNormalMapCanvas(
+  normalMapUrl: string,
+  maxEdge = 768,
+): Promise<HTMLCanvasElement> {
+  const img = await loadImageElement(normalMapUrl);
+  const dims = computeBoundedDimensions(
+    img.naturalWidth || img.width,
+    img.naturalHeight || img.height,
+    maxEdge,
+    64,
+  );
+  const canvas = document.createElement('canvas');
+  canvas.width = dims.width;
+  canvas.height = dims.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('2D Canvas context unavailable');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, dims.width, dims.height);
+  return canvas;
 }
 
 /**
@@ -287,11 +404,13 @@ function buildHighResBackgroundPlate(
 
   if (algorithm !== 'none') {
     if (cleanPlateCanvas) {
+      // A neural LaMa or studio HD Clean Plate already preserves full-res background pixels
+      // and cleanly removes both foreground & midground occluders — never overwrite it with sourceCanvas.
       ctx.drawImage(cleanPlateCanvas, 0, 0, out.width, out.height);
-    } else {
-      const inpaintedCanvas = rgbaToCanvas(inpaintedLowResRgba, procWidth, procHeight);
-      ctx.drawImage(inpaintedCanvas, 0, 0, out.width, out.height);
+      return out;
     }
+    const inpaintedCanvas = rgbaToCanvas(inpaintedLowResRgba, procWidth, procHeight);
+    ctx.drawImage(inpaintedCanvas, 0, 0, out.width, out.height);
   }
 
   const hdValid = buildHighResMaskedLayer(sourceCanvas, validMaskRgba, procWidth, procHeight);
@@ -403,6 +522,9 @@ export function computeLdiAndInpaintAssets(params: {
     midgroundCanvas,
     foregroundCanvas,
     depthCanvas,
+    adjustedDepth,
+    depthWidth: assets.procWidth,
+    depthHeight: assets.procHeight,
     foregroundPreviewUrl: fgThumbCanvas.toDataURL('image/png'),
     holeMaskPreviewUrl: holeThumbCanvas.toDataURL('image/png'),
     inpaintedPreviewUrl,

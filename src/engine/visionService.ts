@@ -22,6 +22,7 @@ import {
   type DepthProbeGrid,
   type ImageColorStats,
 } from './visionAnalysis';
+import { getNeuralToolkitStatus } from './neuralToolkit';
 
 export type VisionModelState = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -87,12 +88,14 @@ export interface ExtractSamMaskResult {
 
 export interface ExtractSubjectMatteOptions {
   /**
-   * Optional depth map to fuse with the crisp RMBG alpha matte:
+   * Optional depth map to fuse with the crisp subject alpha matte:
    * - 'auto': runs Depth Anything V2 automatically
    * - string path/dataUrl: loads existing grayscale depth map
    */
   fuseDepth?: string;
   edgeHaloWidthPx?: number;
+  /** Matting model engine: fast 'rmbg' (BRIA RMBG-1.4 q8) or high-precision 'birefnet' (BiRefNet_lite fp16) */
+  engine?: 'rmbg' | 'birefnet';
   allowFilePath?: boolean;
 }
 
@@ -114,6 +117,8 @@ const SLIMSAM_MODEL_ID = 'Xenova/slimsam-77-uniform';
 const SLIMSAM_LABEL = 'SlimSAM-77 Uniform (ONNX q8)';
 const RMBG_MODEL_ID = 'briaai/RMBG-1.4';
 const RMBG_LABEL = 'BRIA RMBG-1.4 (ONNX q8)';
+const BIREFNET_MODEL_ID = 'onnx-community/BiRefNet_lite-ONNX';
+const BIREFNET_LABEL = 'BiRefNet-Lite (ONNX fp16 Pro Matting)';
 const MODNET_FALLBACK_ID = 'Xenova/modnet';
 const MODNET_LABEL = 'MODNet (ONNX q8 fallback)';
 
@@ -145,6 +150,10 @@ let rmbgStatus: VisionModelState = 'idle';
 let rmbgError: string | null = null;
 let rmbgActiveLabel = RMBG_LABEL;
 
+let birefnetPromise: Promise<MattingBundle> | null = null;
+let birefnetStatus: VisionModelState = 'idle';
+let birefnetError: string | null = null;
+
 function configureCacheDir() {
   env.cacheDir = path.resolve(process.cwd(), '.cache/huggingface');
 }
@@ -163,6 +172,12 @@ export function getVisionModelsStatus() {
       model: rmbgActiveLabel,
       error: rmbgError,
     },
+    birefnet: {
+      status: birefnetStatus,
+      model: BIREFNET_LABEL,
+      error: birefnetError,
+    },
+    neuralToolkit: getNeuralToolkitStatus(),
   };
 }
 
@@ -260,6 +275,32 @@ async function getMattingBundle(): Promise<MattingBundle> {
   })();
 
   rmbgPromise = pending;
+  return pending;
+}
+
+async function getBiRefNetBundle(): Promise<MattingBundle> {
+  if (birefnetPromise) return birefnetPromise;
+  birefnetStatus = 'loading';
+  birefnetError = null;
+  configureCacheDir();
+
+  const pending: Promise<MattingBundle> = (async () => {
+    try {
+      const [processor, model] = await Promise.all([
+        AutoProcessor.from_pretrained(BIREFNET_MODEL_ID),
+        AutoModel.from_pretrained(BIREFNET_MODEL_ID, { dtype: 'fp16' }),
+      ]);
+      birefnetStatus = 'ready';
+      return { model, processor, label: BIREFNET_LABEL };
+    } catch (err) {
+      birefnetStatus = 'error';
+      birefnetError = err instanceof Error ? err.message : 'Не удалось загрузить BiRefNet-Lite';
+      birefnetPromise = null;
+      throw err;
+    }
+  })();
+
+  birefnetPromise = pending;
   return pending;
 }
 
@@ -633,20 +674,33 @@ export async function extractSubjectMatte(
     3,
   );
 
-  const { model, processor, label } = await getMattingBundle();
+  const useBiRefNet = options?.engine === 'birefnet';
+  const { model, processor, label } = useBiRefNet
+    ? await getBiRefNetBundle().catch(() => getMattingBundle())
+    : await getMattingBundle();
   const procOut = await processor(rawImg);
   const pixelValues = procOut.pixel_values;
 
-  // RMBG-1.4 expects { input: pixel_values }; MODNet/generic models accept { input } or { pixel_values }
+  // RMBG-1.4 expects { input }; BiRefNet_lite accepts { input_image } or { pixel_values }
   let modelOut;
   try {
-    modelOut = await model({ input: pixelValues });
+    modelOut = useBiRefNet
+      ? await model({ input_image: pixelValues })
+      : await model({ input: pixelValues });
   } catch {
-    modelOut = await model({ pixel_values: pixelValues });
+    try {
+      modelOut = await model({ pixel_values: pixelValues });
+    } catch {
+      modelOut = await model({ input: pixelValues });
+    }
   }
 
   const outTensor =
-    modelOut.output ?? modelOut.alphas ?? modelOut.logits ?? Object.values(modelOut)[0];
+    modelOut.output_image ??
+    modelOut.output ??
+    modelOut.alphas ??
+    modelOut.logits ??
+    Object.values(modelOut)[0];
   if (!outTensor || !outTensor.data) {
     throw new Error('Модель матирования вернула пустой тензор.');
   }
@@ -664,12 +718,18 @@ export async function extractSubjectMatte(
     if (v < minV) minV = v;
     if (v > maxV) maxV = v;
   }
-  const needsRescale = maxV > 1.05 || minV < -0.05;
+  const isLogits = minV < -0.25 || maxV > 1.5;
+  const needsRescale = !isLogits && (maxV > 1.05 || minV < -0.05);
   const span = Math.max(1e-5, maxV - minV);
 
   const rawAlpha = Buffer.allocUnsafe(planeSize);
   for (let i = 0; i < planeSize; i++) {
-    const v = needsRescale ? (outData[i] - minV) / span : outData[i];
+    let v = outData[i];
+    if (isLogits) {
+      v = 1 / (1 + Math.exp(-v));
+    } else if (needsRescale) {
+      v = (v - minV) / span;
+    }
     rawAlpha[i] = clamp(Math.round(v * 255), 0, 255);
   }
 

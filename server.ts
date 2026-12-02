@@ -11,6 +11,7 @@ import {
   getVisionModelsStatus,
   type SamPromptPoint,
 } from './src/engine/visionService';
+import { estimateNormalMapMoGe2, inpaintPlateLaMa } from './src/engine/neuralToolkit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -114,9 +115,11 @@ async function startServer() {
           typeof req.body?.fuseDepth === 'string' ? req.body.fuseDepth : undefined;
         const edgeHaloWidthPx =
           typeof req.body?.edgeHaloWidthPx === 'number' ? req.body.edgeHaloWidthPx : undefined;
+        const engine = req.body?.engine === 'birefnet' ? 'birefnet' : 'rmbg';
         const result = await extractSubjectMatte(image, {
           fuseDepth,
           edgeHaloWidthPx,
+          engine,
           allowFilePath: false,
         });
         res.json({
@@ -186,6 +189,76 @@ async function startServer() {
         message.includes('Ожидается изображение') ||
         message.includes('Недопустимый путь') ||
         message.includes('Для SlimSAM необходимо')
+          ? 400
+          : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/inpaint-plate', async (req, res) => {
+    const image = req.body?.image;
+    if (typeof image !== 'string' || image.trim().length < 10) {
+      res.status(400).json({ error: 'Не передано изображение для нейросетевого инпейнтинга LaMa.' });
+      return;
+    }
+    try {
+      const mask = typeof req.body?.mask === 'string' ? req.body.mask : undefined;
+      const depthMap = typeof req.body?.depthMap === 'string' ? req.body.depthMap : undefined;
+      const foregroundCut =
+        typeof req.body?.foregroundCut === 'number' ? req.body.foregroundCut : undefined;
+      const dilationPx =
+        typeof req.body?.dilationPx === 'number' ? req.body.dilationPx : undefined;
+      const featherPx =
+        typeof req.body?.featherPx === 'number' ? req.body.featherPx : undefined;
+
+      const result = await inpaintPlateLaMa(image, {
+        mask,
+        depthMap,
+        foregroundCut,
+        dilationPx,
+        featherPx,
+        allowFilePath: false,
+      });
+      res.json({
+        width: result.width,
+        height: result.height,
+        maskCoverage: result.maskCoverage,
+        durationMs: result.durationMs,
+        model: result.model,
+        cleanPlateDataUrl: result.cleanPlateDataUrl,
+        maskDataUrl: result.maskDataUrl,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Ошибка нейросетевого заполнения фона (LaMa).';
+      const status =
+        message.includes('Ожидается изображение') || message.includes('Недопустимый путь')
+          ? 400
+          : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/estimate-normals', async (req, res) => {
+    const image = req.body?.image;
+    if (typeof image !== 'string' || image.trim().length < 10) {
+      res.status(400).json({ error: 'Не передано изображение для расчёта карты нормалей.' });
+      return;
+    }
+    try {
+      const result = await estimateNormalMapMoGe2(image, { allowFilePath: false });
+      res.json({
+        width: result.width,
+        height: result.height,
+        durationMs: result.durationMs,
+        model: result.model,
+        normalDataUrl: result.normalDataUrl,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Ошибка расчёта карты нормалей (MoGe-2).';
+      const status =
+        message.includes('Ожидается изображение') || message.includes('Недопустимый путь')
           ? 400
           : 500;
       res.status(status).json({ error: message });

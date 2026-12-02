@@ -5,6 +5,8 @@
   "category": "Вертикаль 9:16 · AI Глубина",
   "imageUrl": "/src/assets/images/scene_vertical_story_9x16_1795584426409.jpg",
   "depthMapUrl": "/src/assets/images/twilight_balcony_depth_fused.png",
+  "cleanPlateUrl": "/src/assets/images/twilight_balcony_cleanplate_lama.png",
+  "normalMapUrl": "/src/assets/images/twilight_balcony_normals.png",
   "aspectRatio": 0.5625,
   "defaultMotion": "breathe",
   "defaultAtmosphere": "embers",
@@ -14,7 +16,7 @@
   "defaultParallaxStrength": 0.28,
   "defaultLightRays": 0.24,
   "defaultAmbientSway": 0.22,
-  "cinematographyNote": "Depth Anything V2 + силуэтная склейка BRIA RMBG-1.4 и 8 Z-окклюдированных VFX-слоёв: туман в долине с Light Wrap, сумеречные лучи, релайтинг и маятниковое покачивание фонаря (SlimSAM), течение облаков, искры и прохожие на нижней улице.",
+  "cinematographyNote": "Depth Anything V2 + BRIA RMBG-1.4, нейро-инпейнтинг фона LaMa, карта нормалей MoGe-2 с трассировкой теней и 8 Z-окклюдированных VFX-слоёв в Linear HDR.",
   "blueprint": {
     "horizonY": 0.34,
     "groundSlope": 0.42,
@@ -103,7 +105,10 @@
       "flicker": 0.24,
       "flickerSpeed": 1.9,
       "normalStrength": 1.35,
-      "coreGlow": 0.52
+      "coreGlow": 0.52,
+      "shadowStrength": 0.52,
+      "shadowSoftness": 0.055,
+      "specularStrength": 0.34
     },
     {
       "id": "twilight-cloud-drift",
@@ -165,6 +170,7 @@
       "phase": 0.55,
       "depthRange": [0.24, 0.56],
       "depthFeather": 0.04,
+      "rect": { "x": 0.09, "y": 0.205, "w": 0.135, "h": 0.195, "feather": 0.012 },
       "maskUrl": "/src/assets/images/twilight_balcony_mask_lantern.png",
       "opacity": 1.0,
       "speed": 1.0
