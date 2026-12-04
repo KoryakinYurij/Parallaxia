@@ -1705,13 +1705,23 @@ export function resolveTargetAspect(
   }
 }
 
+/** Horizontal source coordinate for the optional agent-authored portrait frame. */
+export function parseCropFocusX(raw: string | null): number | null {
+  const clean = raw?.trim();
+  if (!clean || !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(clean)) return null;
+  const x = Number(clean);
+  return x >= 0 && x <= 1 ? x : null;
+}
+
 /**
- * Computes centered CSS object-fit: cover UV transform so an image of sourceAspect
- * fills a frame of targetAspect with zero stretching and zero black bars.
+ * Computes CSS object-fit: cover UV transform, centered unless a horizontal
+ * source focus is provided for a crop that can be moved horizontally.
+ * Both modes fill the target without stretching or letterboxing.
  */
 export function computeCoverCropTransform(
   sourceAspect: number,
   targetAspect: number,
+  cropFocusX: number | null = null,
 ): CoverCropTransform {
   const src = Math.max(0.1, sourceAspect);
   const dst = Math.max(0.1, targetAspect);
@@ -1724,7 +1734,9 @@ export function computeCoverCropTransform(
     return {
       scaleX,
       scaleY: 1,
-      offsetX: (1 - scaleX) * 0.5,
+      offsetX: cropFocusX === null
+        ? (1 - scaleX) * 0.5
+        : clamp(cropFocusX - scaleX * 0.5, 0, 1 - scaleX),
       offsetY: 0,
     };
   }

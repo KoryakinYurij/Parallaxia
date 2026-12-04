@@ -87,6 +87,23 @@ function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
+const INSPECTION_TIME_LIMIT_SEC = 3600;
+const TIMELINE_BLOCK_SEC = 8;
+
+/** Keep earlier inspection times reachable after the playhead crosses an 8s block. */
+export function updateInspectionTimeline(
+  previousMaxSec: number,
+  timeSec: number,
+): { currentSec: number; maxSec: number } {
+  const currentSec = clamp(Number.isFinite(timeSec) ? timeSec : 0, 0, INSPECTION_TIME_LIMIT_SEC);
+  const maxSec = Math.max(
+    previousMaxSec,
+    TIMELINE_BLOCK_SEC,
+    Math.ceil(currentSec / TIMELINE_BLOCK_SEC) * TIMELINE_BLOCK_SEC,
+  );
+  return { currentSec, maxSec };
+}
+
 /**
  * Parses ?t=<seconds> URL parameter for deterministic timestamp rendering.
  * Rejects empty, non-numeric, or negative strings by returning null.
@@ -97,7 +114,7 @@ export function parseInspectionTimeParam(raw: string | null): number | null {
   if (!trimmed) return null;
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed < 0) return null;
-  return clamp(parsed, 0, 3600);
+  return clamp(parsed, 0, INSPECTION_TIME_LIMIT_SEC);
 }
 
 /**

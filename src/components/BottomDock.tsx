@@ -50,6 +50,8 @@ interface BottomDockProps {
   hasCleanPlate: boolean;
   hasNormalMap: boolean;
   timelineSec: number;
+  timelineMaxSec: number;
+  photoCrop: { center: number; setCenter: (center: number | null) => void } | null;
   hasModifiedEffects: boolean;
   onToggleCollapse: () => void;
   onUpdateState: (patch: Partial<StudioState>) => void;
@@ -238,6 +240,8 @@ export function BottomDock({
   hasCleanPlate,
   hasNormalMap,
   timelineSec,
+  timelineMaxSec,
+  photoCrop,
   hasModifiedEffects,
   onToggleCollapse,
   onUpdateState,
@@ -409,6 +413,30 @@ export function BottomDock({
               </div>
             </div>
 
+            {photoCrop && state.frameAspect === '9:16' && state.comicMode === 'off' && (
+              <div className="flex items-center gap-3 border-b border-white/[0.07] pb-2">
+                <div className="w-full max-w-[250px]">
+                  <SliderControl
+                    id="slider-photo-crop"
+                    label="Горизонтальный центр кадра"
+                    value={photoCrop.center}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    displayValue={`${Math.round(photoCrop.center * 100)}%`}
+                    onChange={photoCrop.setCenter}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => photoCrop.setCenter(null)}
+                  className="rounded border border-white/[0.12] px-2 py-1 text-xs text-[#DCE2EC] hover:border-white/30 cursor-pointer"
+                >
+                  По центру
+                </button>
+              </div>
+            )}
+
             {/* Row 2: Director's Playback Transport (Play/Pause + Timeline Scrubber) & Camera Rig */}
             <div className="flex flex-wrap xl:flex-nowrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2">
               <div className="flex items-center gap-2.5 min-w-[240px] flex-1 max-w-[330px]">
@@ -429,17 +457,17 @@ export function BottomDock({
                     id="director-timeline-scrubber"
                     type="range"
                     min={0}
-                    max={8}
+                    max={timelineMaxSec}
                     step={0.05}
-                    value={Math.min(8, Math.max(0, timelineSec))}
+                    value={timelineSec}
                     onChange={(e) => onScrubTime(parseFloat(e.target.value))}
                     className="studio-slider flex-1"
                   />
                   <span
                     data-testid="timeline-readout"
-                    className="font-mono text-[11px] tabular-nums text-[#DCE2EC] whitespace-nowrap w-[78px] text-right"
+                    className="font-mono text-[11px] tabular-nums text-[#DCE2EC] whitespace-nowrap min-w-[94px] text-right"
                   >
-                    {timelineSec.toFixed(1)}s / 8.0s
+                    {timelineSec.toFixed(2)}s / {timelineMaxSec.toFixed(1)}s
                   </span>
                 </div>
               </div>

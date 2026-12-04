@@ -12,6 +12,7 @@ interface ExportModalProps {
   comicMode?: ComicPlaybackMode;
   comicPanelCount?: number;
   onClose: () => void;
+  onRecordingChange: (recording: boolean) => void;
   onRecordMp4: (durationSec: number, onProgress: (p: number) => void) => Promise<Mp4ExportResult>;
   onRecordWebm: (durationSec: number, onProgress: (p: number) => void) => Promise<Blob>;
   onDownloadFramePng: () => void;
@@ -27,6 +28,7 @@ export function ExportModal({
   comicMode = 'off',
   comicPanelCount = 0,
   onClose,
+  onRecordingChange,
   onRecordMp4,
   onRecordWebm,
   onDownloadFramePng,
@@ -78,6 +80,7 @@ export function ExportModal({
   const handleRecord = async () => {
     setErrorMsg(null);
     setCompletedMsg(null);
+    onRecordingChange(true);
     setRecording(true);
     setProgress(0);
     try {
@@ -111,6 +114,7 @@ export function ExportModal({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Не удалось записать видео.');
     } finally {
+      onRecordingChange(false);
       setRecording(false);
     }
   };

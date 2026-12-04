@@ -26,6 +26,7 @@ import {
   normalizeAiDepthBuffer,
   panelRectToWebGlUv,
   parseAndValidateSceneManifest,
+  parseCropFocusX,
   resolveTargetAspect,
   softenDepthCliffs,
   srgbChannelToLinear,
@@ -42,6 +43,7 @@ import {
   buildProbeGridSvg,
   fuseDepthWithSubjectMatte,
   parseInspectionTimeParam,
+  updateInspectionTimeline,
 } from './visionAnalysis';
 import {
   buildDepthOccludedFallbackEffects,
@@ -1644,3 +1646,31 @@ test('ISSUE-008 normalMapUrl manifest support, point-light shadow/specular param
 });
 
 
+
+test('portrait crop focus centers the chosen source coordinate and clamps at image edges', () => {
+  const src = 16 / 9;
+  const dst = 9 / 16;
+  const centered = computeCoverCropTransform(src, dst);
+  const shifted = computeCoverCropTransform(src, dst, 0.62);
+  assert.equal(shifted.scaleX, centered.scaleX);
+  assert.equal(shifted.offsetX + shifted.scaleX * 0.5, 0.62);
+  assert.equal(computeCoverCropTransform(src, dst, 0).offsetX, 0);
+  assert.equal(computeCoverCropTransform(src, dst, 1).offsetX + shifted.scaleX, 1);
+  assert.deepEqual(computeCoverCropTransform(src, src, 0.62), computeCoverCropTransform(src, src));
+  assert.deepEqual(computeCoverCropTransform(dst, src, 0.62), computeCoverCropTransform(dst, src));
+  assert.equal(parseCropFocusX('0.62'), 0.62);
+  assert.equal(parseCropFocusX('0'), 0);
+  assert.equal(parseCropFocusX('1'), 1);
+  for (const bad of [null, '', 'wat', '-1', '1.1', 'Infinity', '0x1']) {
+    assert.equal(parseCropFocusX(bad), null);
+  }
+});
+
+test('inspection timeline expands without wrapping and keeps the expanded range after seeking back', () => {
+  assert.deepEqual(updateInspectionTimeline(0, 0), { currentSec: 0, maxSec: 8 });
+  assert.deepEqual(updateInspectionTimeline(8, 8), { currentSec: 8, maxSec: 8 });
+  assert.deepEqual(updateInspectionTimeline(8, 9.25), { currentSec: 9.25, maxSec: 16 });
+  assert.deepEqual(updateInspectionTimeline(16, 2), { currentSec: 2, maxSec: 16 });
+  assert.deepEqual(updateInspectionTimeline(16, 3605), { currentSec: 3600, maxSec: 3600 });
+  assert.deepEqual(updateInspectionTimeline(0, NaN), { currentSec: 0, maxSec: 8 });
+});

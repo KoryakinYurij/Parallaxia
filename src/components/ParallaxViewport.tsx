@@ -70,7 +70,8 @@ interface ParallaxViewportProps {
   ldiAssets: ComputedLdiAssets | null;
   normalMapCanvas: HTMLCanvasElement | null;
   fallbackImageUrl: string;
-  onBrushPaint: (nx: number, ny: number, commit: boolean) => void;
+  cropFocusX: number | null;
+  onBrushPaint: (point: { nx: number; ny: number } | null, commit: boolean) => void;
 }
 
 interface LiveMatteRect {
@@ -107,6 +108,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       ldiAssets,
       normalMapCanvas,
       fallbackImageUrl,
+      cropFocusX,
       onBrushPaint,
     },
     ref,
@@ -114,6 +116,13 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
     const mountRef = useRef<HTMLDivElement | null>(null);
     const stateRef = useRef<StudioState>(state);
     stateRef.current = state;
+    // Keep diagnostics, brush coordinates and WebGL sampling on the same transform.
+    // Cinema-tour and comic panels keep their authored framing.
+    const activeCropFocusX = state.frameAspect === '9:16' && state.comicMode === 'off'
+      ? cropFocusX
+      : null;
+    const cropFocusRef = useRef(activeCropFocusX);
+    cropFocusRef.current = activeCropFocusX;
     const dockCollapsedRef = useRef<boolean>(dockCollapsed);
     dockCollapsedRef.current = dockCollapsed;
 
@@ -281,7 +290,11 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       captureFrameDataUrl() {
         const eng = engineRef.current;
         if (!eng) return null;
-        eng.renderNow();
+        const lockedTime = stateRef.current.lockedTimeSec;
+        // A scrub may be committed before the next viewport tick. Use the same
+        // deterministic time path as MP4, rather than re-rendering stale uniforms.
+        if (lockedTime !== null) eng.renderDeterministicFrame(lockedTime);
+        else eng.renderNow();
         const matte = matteRectRef.current;
         const dims = computeExportDimensions(matte.targetAspect, 1280);
         const outCanvas = document.createElement('canvas');
@@ -754,7 +767,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         const eng = engineRef.current;
         const srcAspect = eng ? eng.aspectRatio : 9 / 16;
         const targetAspect = resolveTargetAspect(s.frameAspect, srcAspect);
-        const crop = computeCoverCropTransform(srcAspect, targetAspect);
+        const crop = computeCoverCropTransform(srcAspect, targetAspect, cropFocusRef.current);
 
         const isDepthEdit = s.activeTab === 'depth';
         const comicActive =
@@ -1540,7 +1553,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       const matte = matteRectRef.current;
       const u = (px - matte.x) / Math.max(1, matte.width);
       const v = (py - matte.yFromTop) / Math.max(1, matte.height);
-      const crop = computeCoverCropTransform(matte.sourceAspect, matte.targetAspect);
+      const crop = computeCoverCropTransform(matte.sourceAspect, matte.targetAspect, activeCropFocusX);
 
       // Map visible matte UV into underlying source texture UV
       const nx = crop.offsetX + u * crop.scaleX;
@@ -1563,7 +1576,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         if (coords) {
           setBrushCursor({ x: coords.px, y: coords.py, visible: true });
           if (paintingRef.current && coords.insideFrame) {
-            onBrushPaintRef.current(coords.nx, coords.ny, false);
+            onBrushPaintRef.current(coords, false);
           }
         }
       }
@@ -1576,7 +1589,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
       if (coords.insideFrame) {
         paintingRef.current = true;
         e.currentTarget.setPointerCapture(e.pointerId);
-        onBrushPaintRef.current(coords.nx, coords.ny, false);
+        onBrushPaintRef.current(coords, false);
       }
     };
 
@@ -1587,13 +1600,9 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       const coords = getNormalizedImageCoords(e.clientX, e.clientY);
-      if (coords) {
-        onBrushPaintRef.current(
-          Math.min(1, Math.max(0, coords.nx)),
-          Math.min(1, Math.max(0, coords.ny)),
-          true,
-        );
-      }
+      // Commit the inside stroke even when capture delivers pointerup in the gutter.
+      // An outside release contributes no additional brush dab.
+      onBrushPaintRef.current(coords?.insideFrame ? coords : null, true);
     };
 
     const handlePointerLeave = () => {
@@ -1652,7 +1661,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
               {state.comicPanels.map((panel, idx) => {
                 const srcAspect = imageAssets?.aspectRatio ?? matteRectRef.current.sourceAspect;
                 const tgtAspect = resolveTargetAspect(state.frameAspect, srcAspect);
-                const crop = computeCoverCropTransform(srcAspect, tgtAspect);
+                const crop = computeCoverCropTransform(srcAspect, tgtAspect, activeCropFocusX);
                 const leftPct = ((panel.x - crop.offsetX) / crop.scaleX) * 100;
                 const topPct = ((panel.y - crop.offsetY) / crop.scaleY) * 100;
                 const widthPct = (panel.w / crop.scaleX) * 100;
@@ -1700,7 +1709,7 @@ export const ParallaxViewport = forwardRef<ParallaxViewportHandle, ParallaxViewp
             {(() => {
               const srcAspect = imageAssets?.aspectRatio ?? matteRectRef.current.sourceAspect;
               const tgtAspect = resolveTargetAspect(state.frameAspect, srcAspect);
-              const crop = computeCoverCropTransform(srcAspect, tgtAspect);
+              const crop = computeCoverCropTransform(srcAspect, tgtAspect, activeCropFocusX);
               const toMatteX = (nx: number) => ((nx - crop.offsetX) / crop.scaleX) * 1000;
               const toMatteY = (ny: number) => ((ny - crop.offsetY) / crop.scaleY) * 1000;
               const toMattePctX = (nx: number) => ((nx - crop.offsetX) / crop.scaleX) * 100;

@@ -12,7 +12,7 @@
   - `DISABLE_HMR=true` in preview container: restart dev server before any Playwright check or code will be stale.
   - Headless Chromium uses CPU WebGL2 (SwiftShader): `ParallaxViewport.tsx` auto-detects software GL, lowers raymarch steps (`18 -> 10`), and paces frames via `fenceSync` `afterDraw()`. Stay on **WebGL2 GLSL** (no WebGPU/TSL rewrite).
   - Root-relative asset paths (`/src/assets/images/...`) are copied into prod builds by `copy-unbundled-src-assets` in `vite.config.ts`—do not remove it.
-  - Sandbox has no `.git` repository; rely on live code, `docs/WORKLOG.md`, `docs/ISSUES.md`, and `docs/decisions/` as ground truth.
+  - In a Git checkout use history and working-tree status alongside live code and project docs. In archive-based sandboxes without `.git`, use live code, `docs/WORKLOG.md`, `docs/ISSUES.md`, and `docs/decisions/`.
 
 ## Commands (Verified in `package.json`)
 

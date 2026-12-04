@@ -9,6 +9,8 @@
 
 ## Global Lessons & User Preferences
 
+- **Living photos: start with [the living-photo brief](memory/living-photo-roadmap.md)** (why: the user clarified on 2026-12-04 that the goal is a convincing frozen-but-living moment, not a technically successful export; this brief consolidates evidence, lessons and the next A/B scene).
+
 - **Product North Star — Agent-First VFX Compositing, NEVER flat consumer filter overlays** (why: user explicitly corrected the direction on 2026-11-25 — this app exists to make *the agent's* photo analysis and scene-aware compositing faster, easier, and cinema-grade; user always collaborates with the agent rather than clicking generic "slap mist/dust on top of the image" UI buttons, which look amateurish).
 - **Every visual effect must integrate physically into the photo's 3D space** (why: user requires fog/mist behind subjects rather than over faces, emitters anchored to real scene objects like lanterns/windows, light wrap on foreground edges, and localized masked motion rather than wobbling solid architecture).
 - **Keep 100% local open-source CPU ONNX + WebGL2 simplicity, zero paid API keys, `9:16` primary format** (why: user has no paid API keys and works inside a 4-core AVX2 / 12 GiB RAM CPU-only container; stay on local ONNX models — `depth-anything-v2-base q8` fallback `small`, `slimsam-77-uniform q8`, `RMBG-1.4 q8` / optional `BiRefNet_lite fp16`, OpenCV `LaMa 512`, `MoGe-2 ViT-S` normals — and WebGL2 GLSL; do NOT introduce Python/ComfyUI, heavy FP32 diffusion, or WebGPU/TSL rewrites).

@@ -12,8 +12,9 @@ import {
   detectComicPanels,
   parseAndValidateBlueprint,
   parseAndValidateSceneManifest,
+  parseCropFocusX,
 } from './engine/depthPipeline';
-import { parseInspectionTimeParam } from './engine/visionAnalysis';
+import { parseInspectionTimeParam, updateInspectionTimeline } from './engine/visionAnalysis';
 import {
   computeLdiAndInpaintAssets,
   exportDepthMapDataUrl,
@@ -81,6 +82,7 @@ function parseInitialUrlOverrides(scenes: StudioScenePreset[]) {
       paused: false,
       lockedTimeSec: null as number | null,
       effectsBypass: false,
+      cropFocusX: null as number | null,
     };
   }
   const params = new URLSearchParams(window.location.search);
@@ -173,6 +175,7 @@ function parseInitialUrlOverrides(scenes: StudioScenePreset[]) {
     paused,
     lockedTimeSec,
     effectsBypass,
+    cropFocusX: sceneParam === scene.id ? parseCropFocusX(params.get('cropX')) : null,
   };
 }
 
@@ -181,6 +184,14 @@ export default function App() {
   const initialScene = boot.scene;
   const viewportRef = useRef<ParallaxViewportHandle | null>(null);
   const aiAbortRef = useRef<AbortController | null>(null);
+  const lamaAbortRef = useRef<AbortController | null>(null);
+  const normalsAbortRef = useRef<AbortController | null>(null);
+
+  // The request instance is the owner, even if a scene's URL is selected again.
+  const abortAuxiliaryPasses = useCallback(() => {
+    lamaAbortRef.current?.abort();
+    normalsAbortRef.current?.abort();
+  }, []);
 
   const [state, setState] = useState<StudioState>({
     activeTab: boot.tab,
@@ -223,12 +234,20 @@ export default function App() {
   const [dockCollapsed, setDockCollapsed] = useState(boot.dockCollapsed);
   const [techniquesOpen, setTechniquesOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const exportKeyboardLockRef = useRef(false);
   const [recipeOpen, setRecipeOpen] = useState(false);
   const [loadingScene, setLoadingScene] = useState(true);
   const [sceneError, setSceneError] = useState<string | null>(null);
-  const [timelineSec, setTimelineSec] = useState<number>(boot.lockedTimeSec ?? 0);
+  const [timeline, setTimeline] = useState(() => updateInspectionTimeline(0, boot.lockedTimeSec ?? 0));
+  const setTimelineSec = useCallback((sec: number) => {
+    setTimeline((prev) => {
+      const next = updateInspectionTimeline(prev.maxSec, sec);
+      return next.currentSec === prev.currentSec && next.maxSec === prev.maxSec ? prev : next;
+    });
+  }, []);
 
   const [customImageUrl, setCustomImageUrl] = useState<string | null>(null);
+  const [customCropFocusX, setCustomCropFocusX] = useState<number | null>(null);
   const [customTitle, setCustomTitle] = useState<string | null>(null);
   const [customNote, setCustomNote] = useState<string | null>(null);
   const [customBlueprint, setCustomBlueprint] = useState<SceneDepthBlueprint | null>(null);
@@ -268,9 +287,11 @@ export default function App() {
   const activeSceneTitle = customTitle ?? activePreset.title;
   const activeNote = customNote ?? activePreset.cinematographyNote;
   const activeBlueprint = customBlueprint ?? activePreset.blueprint;
-  const effectiveDepthMapUrl = customDepthMapUrl ?? activePreset.depthMapUrl ?? null;
-  const effectiveCleanPlateUrl = customCleanPlateUrl ?? activePreset.cleanPlateUrl ?? null;
-  const effectiveNormalMapUrl = customNormalMapUrl ?? activePreset.normalMapUrl ?? null;
+  // The preset stays selected for navigation, but its derived maps belong only to its own image.
+  const sourcePreset = customImageUrl ? null : activePreset;
+  const effectiveDepthMapUrl = customDepthMapUrl ?? sourcePreset?.depthMapUrl ?? null;
+  const effectiveCleanPlateUrl = customCleanPlateUrl ?? sourcePreset?.cleanPlateUrl ?? null;
+  const effectiveNormalMapUrl = customNormalMapUrl ?? sourcePreset?.normalMapUrl ?? null;
 
   // Build current live manifest snapshot for the Recipe JSON modal
   const liveManifest = useMemo<StudioScenePreset>(
@@ -280,9 +301,9 @@ export default function App() {
       title: activeSceneTitle,
       category: activePreset.category,
       imageUrl: customImageUrl ? '(uploaded-data-url)' : activePreset.imageUrl,
-      ...(activePreset.depthMapUrl ? { depthMapUrl: activePreset.depthMapUrl } : {}),
-      ...(activePreset.cleanPlateUrl ? { cleanPlateUrl: activePreset.cleanPlateUrl } : {}),
-      ...(activePreset.normalMapUrl ? { normalMapUrl: activePreset.normalMapUrl } : {}),
+      ...(sourcePreset?.depthMapUrl ? { depthMapUrl: sourcePreset.depthMapUrl } : {}),
+      ...(sourcePreset?.cleanPlateUrl ? { cleanPlateUrl: sourcePreset.cleanPlateUrl } : {}),
+      ...(sourcePreset?.normalMapUrl ? { normalMapUrl: sourcePreset.normalMapUrl } : {}),
       ...(state.comicPanels.length >= 2 ? { comicPanels: state.comicPanels } : {}),
       ...(state.comicMode !== 'off' ? { defaultComicMode: state.comicMode } : {}),
       aspectRatio: imageAssets?.aspectRatio ?? activePreset.aspectRatio,
@@ -300,6 +321,7 @@ export default function App() {
     }),
     [
       activePreset,
+      sourcePreset,
       activeSceneTitle,
       customImageUrl,
       imageAssets,
@@ -363,12 +385,13 @@ export default function App() {
     invertExternalDepth,
   ]);
 
-  // Abort any in-flight AI depth request on unmount
+  // Abort in-flight AI requests on unmount
   useEffect(() => {
     return () => {
       aiAbortRef.current?.abort();
+      abortAuxiliaryPasses();
     };
-  }, []);
+  }, [abortAuxiliaryPasses]);
 
   // Load optional HD Clean Plate background whenever active cleanPlateUrl or display size changes
   useEffect(() => {
@@ -445,6 +468,11 @@ export default function App() {
   // Keyboard shortcuts: H toggles bottom dock, Space toggles play/pause, Escape closes modals
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Do not let global shortcuts hide the active export or change its scene.
+      if (exportKeyboardLockRef.current) {
+        if (e.key === ' ' || e.key === 'Escape') e.preventDefault();
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'h' || e.key === 'H' || e.key === 'р' || e.key === 'Р') {
         setDockCollapsed((c) => !c);
@@ -471,15 +499,17 @@ export default function App() {
       setTimelineSec(state.lockedTimeSec);
       return;
     }
-    if (!state.isPlaying) return;
-    const id = window.setInterval(() => {
+    const sampleTime = () => {
       const t = viewportRef.current?.getCurrentTimeSec();
       if (typeof t === 'number' && Number.isFinite(t)) {
-        setTimelineSec(t % 8);
+        setTimelineSec(t);
       }
-    }, 180);
+    };
+    sampleTime();
+    if (!state.isPlaying) return;
+    const id = window.setInterval(sampleTime, 180);
     return () => window.clearInterval(id);
-  }, [state.isPlaying, state.lockedTimeSec]);
+  }, [setTimelineSec, state.isPlaying, state.lockedTimeSec]);
 
   const updateState = useCallback((patch: Partial<StudioState>) => {
     setState((prev) => ({
@@ -492,14 +522,14 @@ export default function App() {
   }, []);
 
   const handleScrubTime = useCallback((sec: number) => {
-    const clamped = Math.max(0, Math.min(8, sec));
+    const clamped = Math.min(timeline.maxSec, updateInspectionTimeline(0, sec).currentSec);
     setTimelineSec(clamped);
     setState((prev) => ({
       ...prev,
       isPlaying: false,
       lockedTimeSec: clamped,
     }));
-  }, []);
+  }, [setTimelineSec, timeline.maxSec]);
 
   const handleToggleEffectLayer = useCallback((effectId: string) => {
     setState((prev) => ({
@@ -598,6 +628,9 @@ export default function App() {
   }, [activeImageUrl, state.comicMode, state.comicPanels, triggerAiDepthForImage]);
 
   const handleRunLaMaInpaint = useCallback(async () => {
+    lamaAbortRef.current?.abort();
+    const controller = new AbortController();
+    lamaAbortRef.current = controller;
     setLamaBusy(true);
     setSceneError(null);
     setLamaNote('Нейро-восстановление чистого фона (LaMa ONNX)...');
@@ -608,37 +641,51 @@ export default function App() {
         depthMap: effectiveDepthMapUrl ?? undefined,
         foregroundCut: cut,
         dilationPx: 9,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setCustomCleanPlateUrl(res.cleanPlateDataUrl);
       setState((prev) => ({ ...prev, inpaintMode: 'multipass' }));
       const sec = (res.durationMs / 1000).toFixed(1);
       const pct = Math.round(res.maskCoverage * 100);
       setLamaNote(`LaMa Clean Plate готов за ${sec} с · маска ${pct}%.`);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : 'Не удалось выполнить нейро-инпейнтинг LaMa';
       setSceneError(msg);
       setLamaNote(null);
     } finally {
-      setLamaBusy(false);
+      if (!controller.signal.aborted) {
+        lamaAbortRef.current = null;
+        setLamaBusy(false);
+      }
     }
   }, [activeImageUrl, effectiveDepthMapUrl, state.foregroundCut, state.midgroundCut]);
 
   const handleRunAiNormals = useCallback(async () => {
+    normalsAbortRef.current?.abort();
+    const controller = new AbortController();
+    normalsAbortRef.current = controller;
     setNormalsBusy(true);
     setSceneError(null);
     setAiDepthNote('Расчёт карты нормалей поверхности (MoGe-2 ONNX)...');
     try {
-      const res = await requestNormalMapEstimation(activeImageUrl);
+      const res = await requestNormalMapEstimation(activeImageUrl, controller.signal);
+      if (controller.signal.aborted) return;
       setCustomNormalMapUrl(res.normalDataUrl);
       setState((prev) => ({ ...prev, depthOverlay: 'normals' }));
       const sec = (res.durationMs / 1000).toFixed(1);
       setAiDepthNote(`AI-нормали MoGe-2 готовы за ${sec} с (${res.width}×${res.height}).`);
     } catch (err) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : 'Не удалось рассчитать AI-нормали';
       setSceneError(msg);
       setAiDepthNote(null);
     } finally {
-      setNormalsBusy(false);
+      if (!controller.signal.aborted) {
+        normalsAbortRef.current = null;
+        setNormalsBusy(false);
+      }
     }
   }, [activeImageUrl]);
 
@@ -776,6 +823,7 @@ export default function App() {
     const preset = STUDIO_SCENES.find((s) => s.id === sceneId);
     if (!preset) return;
     aiAbortRef.current?.abort();
+    abortAuxiliaryPasses();
     setAiDepthBusy(false);
     setAiDepthNote(null);
     setLamaBusy(false);
@@ -783,6 +831,7 @@ export default function App() {
     setNormalsBusy(false);
     setComicNote(null);
     setCustomImageUrl(null);
+    setCustomCropFocusX(null);
     setCustomTitle(null);
     setCustomNote(null);
     setCustomBlueprint(null);
@@ -812,7 +861,7 @@ export default function App() {
       comicPanels: preset.comicPanels ?? [],
       comicActivePanel: -1,
     }));
-  }, []);
+  }, [abortAuxiliaryPasses]);
 
   const handleUploadImage = useCallback(
     (file: File) => {
@@ -826,16 +875,21 @@ export default function App() {
           );
           const isComic = comicDet.detected && comicDet.panels.length >= 2;
 
+          abortAuxiliaryPasses();
+          setLamaBusy(false);
+          setNormalsBusy(false);
           setCustomImageUrl(dataUrl);
+          setCustomCropFocusX(null);
           setCustomTitle(file.name.replace(/\.[^.]+$/, '') || 'Пользовательское фото');
+          // These upload notes outlive a failed depth request. Only its success path announces a ready map.
           setCustomNote(
             isComic
-              ? `Автоматически найдено ${comicDet.panels.length} кадра комикса — включён режим «Живая страница» с раздельной AI-глубиной.`
-              : 'Локальная AI-глубина Depth Anything V2 готова. Для авторского композитинга VFX используйте JSON-манифест или CLI-инструменты.',
+              ? `Обнаружено кадров: ${comicDet.panels.length}. Включён режим «Живая страница».`
+              : 'Фото загружено. Упрощённая глубина доступна без AI-карты.',
           );
           setComicNote(
             isComic
-              ? `Обнаружен комикс (${comicDet.panels.length} кадра) — рассчитана независимая AI-глубина.`
+              ? `Обнаружено кадров: ${comicDet.panels.length}. Для раздельного объёма используйте «AI Глубина по кадрам».`
               : null,
           );
           setCustomBlueprint({
@@ -881,7 +935,7 @@ export default function App() {
           setSceneError(err instanceof Error ? err.message : 'Ошибка загрузки файла');
         });
     },
-    [triggerAiDepthForImage],
+    [abortAuxiliaryPasses, triggerAiDepthForImage],
   );
 
   const handleUploadDepthMap = useCallback((file: File) => {
@@ -927,8 +981,9 @@ export default function App() {
         setCustomNote(m.cinematographyNote);
         setCustomDepthMapUrl(m.depthMapUrl ?? null);
         setDepthSource(m.depthMapUrl ? 'external-png' : 'blueprint');
-        if (m.cleanPlateUrl) setCustomCleanPlateUrl(m.cleanPlateUrl);
-        if (m.normalMapUrl) setCustomNormalMapUrl(m.normalMapUrl);
+        // Replace recipe-owned overrides; missing passes fall back to this source's defaults.
+        setCustomCleanPlateUrl(m.cleanPlateUrl ?? null);
+        setCustomNormalMapUrl(m.normalMapUrl ?? null);
         setState((prev) => ({
           ...prev,
           motionPreset: m.defaultMotion,
@@ -956,18 +1011,20 @@ export default function App() {
 
   const brushThrottleRef = useRef(0);
   const handleBrushPaint = useCallback(
-    (nx: number, ny: number, commit: boolean) => {
+    (point: { nx: number; ny: number } | null, commit: boolean) => {
       if (!imageAssets || !depthBufferRef.current) return;
-      applyDepthBrushStroke({
-        depth: depthBufferRef.current,
-        width: imageAssets.procWidth,
-        height: imageAssets.procHeight,
-        nx,
-        ny,
-        radiusNorm: state.brushRadius,
-        strength: state.brushStrength,
-        tool: state.brushTool,
-      });
+      if (point) {
+        applyDepthBrushStroke({
+          depth: depthBufferRef.current,
+          width: imageAssets.procWidth,
+          height: imageAssets.procHeight,
+          nx: point.nx,
+          ny: point.ny,
+          radiusNorm: state.brushRadius,
+          strength: state.brushStrength,
+          tool: state.brushTool,
+        });
+      }
 
       const now = performance.now();
       if (commit || now - brushThrottleRef.current > 90) {
@@ -1039,6 +1096,9 @@ export default function App() {
           ldiAssets={ldiAssets}
           normalMapCanvas={normalMapCanvas}
           fallbackImageUrl={activeImageUrl}
+          cropFocusX={customImageUrl
+            ? customCropFocusX
+            : sourcePreset?.id === initialScene.id ? boot.cropFocusX : null}
           onBrushPaint={handleBrushPaint}
         />
 
@@ -1099,7 +1159,12 @@ export default function App() {
           hasExternalDepth={Boolean(effectiveDepthMapUrl)}
           hasCleanPlate={Boolean(effectiveCleanPlateUrl)}
           hasNormalMap={Boolean(effectiveNormalMapUrl)}
-          timelineSec={timelineSec}
+          timelineSec={timeline.currentSec}
+          timelineMaxSec={timeline.maxSec}
+          photoCrop={customImageUrl && imageAssets && !loadingScene &&
+            imageAssets.aspectRatio > 9 / 16 + 0.002
+            ? { center: customCropFocusX ?? 0.5, setCenter: setCustomCropFocusX }
+            : null}
           hasModifiedEffects={
             state.effectsBypass ||
             JSON.stringify(state.effects) !== JSON.stringify(activePreset.effects ?? [])
@@ -1166,6 +1231,7 @@ export default function App() {
         comicMode={state.comicMode}
         comicPanelCount={state.comicPanels.length}
         onClose={() => setExportOpen(false)}
+        onRecordingChange={(recording) => { exportKeyboardLockRef.current = recording; }}
         onRecordMp4={(durationSec, onProgress) => {
           if (!viewportRef.current) {
             return Promise.reject(new Error('Viewport не готов'));
